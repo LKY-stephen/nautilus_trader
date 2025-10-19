@@ -44,6 +44,7 @@ pub enum BlockchainSyncReportItems {
     Blocks,
     PoolCreatedEvents,
     PoolEvents,
+    PoolProfilerBootstrap,
 }
 
 impl Display for BlockchainSyncReportItems {

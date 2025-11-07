@@ -15,6 +15,9 @@
 
 //! Python bindings from `pyo3`.
 
+pub mod enums;
+pub mod http;
+
 use pyo3::prelude::*;
 
 /// Loaded as `nautilus_pyo3.dydx`.
@@ -25,5 +28,6 @@ use pyo3::prelude::*;
 #[pymodule]
 pub fn dydx(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__package__", "nautilus_trader.core.nautilus_pyo3.dydx")?;
+    m.add_class::<crate::http::client::DydxHttpClient>()?;
     Ok(())
 }

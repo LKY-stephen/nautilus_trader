@@ -13,16 +13,37 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+//! Demonstrates dynamic instrument loading with [`MarketSlugFilter`].
+//!
+//! Polymarket "Up/Down" markets follow a predictable slug pattern:
+//! `{asset}-updown-15m-{unix_timestamp}`, where the timestamp is aligned to
+//! 15-minute boundaries. This binary loads instruments for the current period
+//! and the next two upcoming periods across BTC, ETH, SOL, and XRP.
+//!
+//! Because [`MarketSlugFilter`] accepts a closure, the slug list is
+//! re-evaluated on each `load_all()` call — so a long-running process can
+//! call `load_all()` periodically and always get the latest time window
+//! without rebuilding the filter.
+//!
+//! # Usage
+//!
+//! ```sh
+//! cargo run -p nautilus-polymarket --bin updown_markets
+//! ```
+
 use nautilus_common::providers::InstrumentProvider;
 use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_polymarket::{
-    http::gamma::PolymarketGammaHttpClient, providers::PolymarketInstrumentProvider,
+    filters::MarketSlugFilter, http::gamma::PolymarketGammaHttpClient,
+    providers::PolymarketInstrumentProvider,
 };
 
 const PERIOD_SECS: u64 = 15 * 60; // 15 minutes
 const ASSETS: &[&str] = &["btc", "eth", "sol", "xrp"];
 const NUM_PERIODS: u64 = 3; // current + next 2
 
+/// Generates market slugs for the current and next [`NUM_PERIODS`] 15-minute
+/// Up/Down windows across all configured [`ASSETS`].
 fn build_updown_slugs() -> Vec<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,18 +68,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     nautilus_common::logging::ensure_logging_initialized();
 
     let http_client = PolymarketGammaHttpClient::new(None, None)?;
-    let mut provider = PolymarketInstrumentProvider::new(http_client);
-
-    let slugs = build_updown_slugs();
-    provider.load_by_slugs(slugs).await?;
+    let filter = MarketSlugFilter::new(build_updown_slugs);
+    let mut provider = PolymarketInstrumentProvider::with_filter(http_client, Box::new(filter));
+    provider.load_all(None).await?;
 
     let instruments = provider.store().list_all();
     println!("Loaded {} instruments:\n", instruments.len());
 
     for instrument in instruments {
         let id = Instrument::id(instrument);
-        let expiration =
-            Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| format!("{ns}"));
+        let expiration = Instrument::expiration_ns(instrument).map_or("N/A".to_string(), |ns| {
+            let secs = (ns.as_u64() / 1_000_000_000) as i64;
+            chrono::DateTime::from_timestamp(secs, 0).map_or("N/A".to_string(), |dt| {
+                dt.format("%Y-%m-%d %H:%M UTC").to_string()
+            })
+        });
 
         if let InstrumentAny::BinaryOption(opt) = instrument {
             println!(

@@ -15,6 +15,7 @@
 
 //! Common types, constants, and utilities for the Binance adapter.
 
+pub mod bar;
 pub mod consts;
 pub mod credential;
 pub mod dispatch;

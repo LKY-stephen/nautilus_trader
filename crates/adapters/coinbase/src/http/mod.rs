@@ -18,4 +18,4 @@ pub mod error;
 pub mod models;
 pub mod parse;
 
-pub use client::CoinbaseHttpClient;
+pub use client::{CoinbaseHttpClient, CoinbaseRawHttpClient};

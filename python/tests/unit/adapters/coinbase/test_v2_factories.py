@@ -16,8 +16,8 @@
 import sys
 
 import pytest
+from unit.adapters.example_modules import load_example_module
 
-from examples.coinbase import exec_tester as coinbase_exec_tester
 from nautilus_trader.adapters.coinbase import COINBASE
 from nautilus_trader.adapters.coinbase import CoinbaseDataClientConfig
 from nautilus_trader.adapters.coinbase import CoinbaseDataClientFactory
@@ -34,6 +34,7 @@ from nautilus_trader.model import TraderId
 
 SMOKE_API_KEY = "organizations/test-org/apiKeys/test-key"
 SMOKE_API_SECRET = "test-pem-placeholder"
+coinbase_exec_tester = load_example_module("coinbase", "exec_tester")
 
 
 def test_coinbase_factories_expose_python_v2_names() -> None:

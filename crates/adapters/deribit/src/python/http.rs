@@ -37,8 +37,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitHttpClient {
     /// High-level Deribit HTTP client with domain-level abstractions.
     ///
@@ -483,7 +483,7 @@ impl DeribitHttpClient {
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///

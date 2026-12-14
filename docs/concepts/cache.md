@@ -155,7 +155,7 @@ For queued backings, persistence attempts can fail at writer-channel admission o
 worker. Both failures are logged. Cache success confirms the cache operation, not queue admission or
 durable storage. Restored state can therefore differ from the running cache.
 
-:::note Shut down on persistence errors
+:::note[Shut down on persistence errors]
 To request a normal shutdown when a persistence error is logged, set `shutdown_on_error=True` in
 [`LiveNodeConfig`](live.md#shutdown-on-error) or
 [`BacktestEngineConfig`](backtesting/apis-and-runs.md#shutdown-on-error). This setting responds to Rust error
@@ -176,6 +176,10 @@ the best-effort persistence policy, so their persistence failures are logged wit
 - Startup does not restore bounded market-data histories or the running process.
 - A backing does not provide a complete event archive or synchronize nodes. Each node owns its
   in-memory cache, even when nodes share a database namespace.
+- Redis stores an instrument or account event together with the currencies it references, so losing a
+  currency's own write does not prevent the record from being restored. With the `defi` feature, a
+  currency whose code contains `@`, as a token's code does, is stored only by a write that checks a
+  token's contract: the currency's own write, or an instrument write whose token marker names it.
 - With the `defi` feature, Redis and Postgres restore full token currency definitions before dependent
   instruments. Instrument writes wait for persistent conflict checks, including legacy updates. Integrity
   conflicts fail recovery. See [token currency recovery](../integrations/blockchain.md#token-currency-identity-and-recovery)
@@ -224,7 +228,7 @@ connecting to a new cache database or using an existing one after upgrading Naut
 The schema includes the `greeks` and `yield_curve` tables, which are required even with
 `save_market_data = false`.
 
-:::warning Legacy position OMS metadata
+:::warning[Legacy position OMS metadata]
 Legacy keys omit the trader ID. Postgres skips unscoped `position_oms:` keys when loading application
 data. A position with only a matching legacy key restores as
 `UNSPECIFIED`, even in a single-trader database or when the ID would normally imply `NETTING`.
@@ -246,7 +250,7 @@ nautilus database assign-account --account-id <ACCOUNT_ID> --trader-id <TRADER_I
 
 :::
 
-:::warning Legacy betting instruments
+:::warning[Legacy betting instruments]
 Earlier versions stored betting instruments without their event, market, or selection metadata.
 Recovery stops with `Invalid betting instrument row <ID>` if the matching `betting_instrument`
 row is missing or its metadata is invalid.
@@ -272,11 +276,16 @@ cascades to its betting metadata, orders, positions, order and position events, 
   bars, Greeks, and yield curves; neither built-in backing persists order books or funding rates.
 
 Use one writer per Redis cache namespace. A purge can discard an event appended by another writer.
-The writer skips events that match the last stored ID. Grant account writers `LRANGE` access for
-this check, even when `purge_from_database=False`. The cache ignores existing duplicate IDs on
-reload and removes them on the next persisted purge. A purge replaces the list in a single
-transaction. If an account uses a currency that the process has yet to register, a purge also
-needs `SCAN` and `MGET` access to the stored currency definitions.
+The writer skips events that match the last stored ID, and stores each event in one transaction with
+the currencies the event references. Even when `purge_from_database=False`, grant account writers
+`LRANGE` access for the ID check, and `MULTI`, `EXEC` and `SET` access for the transaction, with
+write access to the `<trader_key>:currencies:*` keys. `SET NX` needs that access even when the
+currency is already stored. The cache ignores existing duplicate IDs on reload and removes them on
+the next persisted purge. A purge replaces the list in a single transaction. If an account uses a
+currency that the process has yet to register, a purge also needs `SCAN` and `MGET` access to the
+stored currency definitions. Instrument writers need the same write access to the currency keys.
+Each instrument is stored in its own transaction with the currencies it references, so a refused
+currency write fails only that instrument.
 
 Keep `purge_from_database=False` until all readers of the Redis cache run NautilusTrader 2.0.0
 or later. If the setting is already enabled, disable it before a rolling upgrade. This pauses

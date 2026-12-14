@@ -1,1 +1,1 @@
-"""Standalone Gate market dashboard and NautilusTrader integration."""
+"""Gate strategy dashboard and NautilusTrader integration."""

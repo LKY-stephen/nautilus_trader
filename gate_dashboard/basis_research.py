@@ -1,4 +1,9 @@
-"""Replay the Gate cross-stablecoin basis study from public historical candles."""
+"""Replay the Gate cross-stablecoin basis study from public historical candles.
+
+Run `python -m gate_dashboard.basis_research --end 2026-12-13` to reproduce
+the 28-day screen with a 14-day calibration period and an exclusive UTC cutoff.
+Sparse USD1 trades limit what candle spreads can establish about executable fills.
+"""
 
 import argparse
 import asyncio

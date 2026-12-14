@@ -1,5 +1,6 @@
 httpx==0.29.0
 nautilus-trader==2.0.0rc10
+numpy==2.5.5
 starlette==1.10.0
 uvicorn==0.56.0
 websockets==17.4

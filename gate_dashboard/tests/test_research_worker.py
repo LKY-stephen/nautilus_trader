@@ -62,12 +62,18 @@ class TestResearchWorker(unittest.IsolatedAsyncioTestCase):
                 ),
                 patch.dict(os.environ, {"GATE_FEE_KEY": "fixture"}),
             ):
-                first = asyncio.create_task(worker.run("scalp", "BTC_USDT", 2))
+                first = asyncio.create_task(
+                    worker.run("demo", "1y", root=Path(directory), package="example")
+                )
                 await asyncio.sleep(0)
-                second = asyncio.create_task(worker.run("scalp", "BTC_USDT", 2))
+                second = asyncio.create_task(
+                    worker.run("demo", "1y", root=Path(directory), package="example")
+                )
                 await asyncio.sleep(0)
                 with self.assertRaises(BacktestBusy):
-                    await worker.run("pairs", "BTC_USDT", 2)
+                    await worker.run(
+                        "demo", "2y", root=Path(directory), package="example"
+                    )
                 process.written.set()
                 first_result, second_result = await asyncio.gather(first, second)
             self.assertEqual(first_result, second_result)
@@ -85,7 +91,9 @@ class TestResearchWorker(unittest.IsolatedAsyncioTestCase):
                 "gate_dashboard.research_worker.asyncio.create_subprocess_exec",
                 AsyncMock(return_value=process),
             ):
-                active = asyncio.create_task(worker.run("scalp", "BTC_USDT", 14))
+                active = asyncio.create_task(
+                    worker.run("demo", "1y", root=Path(directory), package="example")
+                )
                 await asyncio.sleep(0)
                 await worker.stop()
                 with self.assertRaisesRegex(BacktestBusy, "canceled"):

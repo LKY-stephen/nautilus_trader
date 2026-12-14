@@ -63,7 +63,10 @@ def price_text(value: object, *, positive: bool = False) -> str | None:
     return None if parsed is None or (positive and parsed <= 0) else format(parsed, "f")
 
 
-def settle_for(symbol: str) -> str:
+def settle_for(symbol: str, *, public_history: bool = False) -> str:
+    # Imported strategies can research other USDT contracts without expanding trading access
+    if public_history and re.fullmatch(r"[A-Z0-9]{1,64}_USDT", symbol):
+        return "usdt"
     if symbol not in SYMBOLS:
         raise ValueError("Unknown Gate contract")
     return symbol.rsplit("_", 1)[1].lower()
@@ -131,7 +134,11 @@ class GateRest:
                 "Gate transport unavailable", uncertain=method != "GET"
             ) from exc
         try:
-            result = response.json()
+            # Preserve unquoted market prices and rates before writing historical inputs
+            if not self.testnet and credentials is None:
+                result = response.json(parse_float=Decimal)
+            else:
+                result = response.json()
         except ValueError as exc:
             raise GateError(
                 f"Invalid Gate response (HTTP {response.status_code})",
@@ -147,9 +154,10 @@ class GateRest:
         return result
 
     async def contract(self, symbol: str) -> dict:
+        settle = settle_for(symbol, public_history=not self.testnet)
         return await self._request(
             "GET",
-            f"/futures/{settle_for(symbol)}/contracts/{symbol}",
+            f"/futures/{settle}/contracts/{symbol}",
             decimal_sizes=True,
         )
 
@@ -195,9 +203,10 @@ class GateRest:
             or not 0 < end - start <= 2000 * INTERVALS[interval]
         ):
             raise ValueError("Invalid Gate historical candle range")
+        settle = settle_for(symbol, public_history=not self.testnet)
         return await self._request(
             "GET",
-            f"/futures/{settle_for(symbol)}/candlesticks",
+            f"/futures/{settle}/candlesticks",
             decimal_sizes=True,
             query={
                 "contract": f"mark_{symbol}" if mark else symbol,
@@ -213,11 +222,16 @@ class GateRest:
         params = {"contract": symbol, "limit": 12}
         if start is not None and end is not None:
             params.update({"from": start, "to": end - 1, "limit": 100})
+        settle = settle_for(symbol, public_history=not self.testnet)
         rows = await self._request(
             "GET",
-            f"/futures/{settle_for(symbol)}/funding_rate",
+            f"/futures/{settle}/funding_rate",
             query=params,
         )
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or type(row.get("t")) is not int for row in rows
+        ):
+            raise GateError(f"Invalid funding data for {symbol}")
         return sorted(rows, key=lambda row: row["t"], reverse=True)
 
     async def historical_spot(self, symbol: str, start: int, end: int) -> list:

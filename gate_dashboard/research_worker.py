@@ -6,8 +6,10 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from .gate import GateError
+from .scenarios import SCENARIOS
 from .shadow import ShadowStore
 
 
@@ -17,7 +19,7 @@ class BacktestBusy(ValueError):
 
 @dataclass
 class BacktestJob:
-    config: tuple[str, str, int]
+    config: tuple[str, ...]
     task: asyncio.Task | None = None
     process: asyncio.subprocess.Process | None = None
     canceled: bool = False
@@ -37,8 +39,27 @@ class ResearchWorker:
             else None,
         }
 
-    async def run(self, strategy: str, symbol: str, days: int) -> dict:
-        config = (strategy, symbol if strategy == "scalp" else "", days)
+    async def run(
+        self,
+        strategy: str,
+        period: str,
+        *,
+        root: Path | None,
+        package: str,
+        options: dict[str, str] | None = None,
+    ) -> dict:
+        if period not in SCENARIOS:
+            raise ValueError("Unknown backtest scenario")
+        source = ("--strategy-root", str(root)) if root is not None else ("--uploaded",)
+        config = (
+            strategy,
+            period,
+            *source,
+            "--package",
+            package,
+            "--options",
+            json.dumps(options or {}, sort_keys=True),
+        )
         if self.job and not self.job.task.done():
             if self.job.config != config:
                 raise BacktestBusy("A different backtest is running")
@@ -72,7 +93,6 @@ class ResearchWorker:
                 process.terminate()
 
     async def _run(self, job: BacktestJob) -> dict:
-        strategy, symbol, days = job.config
         env = {
             name: value
             for name, value in os.environ.items()
@@ -83,11 +103,9 @@ class ResearchWorker:
                 sys.executable,
                 "-m",
                 "gate_dashboard.backtest_worker",
-                strategy,
-                symbol,
-                str(days),
-                "--catalog-root",
-                str(self.store.path.parent / "catalogs"),
+                *job.config,
+                "--history-db",
+                str(self.store.path.parent / "history.sqlite3"),
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=None,
@@ -96,9 +114,7 @@ class ResearchWorker:
                 self._terminate(job.process)
             else:
                 self.state = "running"
-            output, _ = await asyncio.wait_for(
-                job.process.communicate(), 100 if days == 90 else 65
-            )
+            output, _ = await asyncio.wait_for(job.process.communicate(), 900)
             if job.canceled:
                 self.state = "stopped"
                 raise BacktestBusy("Backtest canceled")
@@ -107,14 +123,19 @@ class ResearchWorker:
                     f"Backtest worker exited with code {job.process.returncode}"
                 )
             message = json.loads(output)
+            if "invalid" in message:
+                self.state = "failed"
+                raise ValueError(message["invalid"])
             if "error" in message:
                 raise GateError(message["error"])
-            result = self.store.record_backtest(message["result"])
+            result = await asyncio.to_thread(
+                self.store.record_backtest, message["result"]
+            )
             self.state = "completed"
             return result
         except TimeoutError as exc:
             self.state = "failed"
-            raise GateError("Timed out preparing Gate historical data") from exc
+            raise GateError("Backtest timed out") from exc
         except (GateError, OSError, json.JSONDecodeError, KeyError):
             self.state = "failed"
             raise

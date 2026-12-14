@@ -1,31 +1,29 @@
 "use strict";
 
 const element = (id) => document.getElementById(id);
-const watchlist = ["BTC_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT"];
 const views = {
-  markets: "Markets",
+  strategies: "Strategies",
   research: "Backtest",
   shadow: "Shadow",
-  basis: "Stablecoin basis",
   connection: "Node & testnet",
 };
 const state = {
-  view: "markets",
-  symbol: "BTC_USDT",
-  interval: "15m",
-  markets: new Map(),
-  history: null,
+  view: "strategies",
   result: null,
   stream: false,
+  packages: [],
+  shadowRuns: [],
 };
-let historyRequest;
+let backtestBusy = false;
+let catalogReady = false;
 let nodeBusy = false;
 let testNodeBusy = false;
 let testAccountBusy = false;
 let testAccountFinalRefresh = false;
 let testHistoryBusy = false;
 let shadowBusy = false;
-let shadowJournal = { id: null, after: 0, busy: false };
+let shadowError = "";
+let shadowJournal = { id: null, points: [] };
 const format = (value, digits = 2) =>
   value == null || !Number.isFinite(Number(value))
     ? "—"
@@ -90,130 +88,14 @@ function detailRows(id, entries) {
   );
 }
 
-function metric(label, value, foot, ticker = null) {
-  const node = make(ticker ? "button" : "div", null, "metric");
-  const head = make("span", null, "metric-head");
-  if (ticker) {
-    const coin = ticker.split("_")[0];
-    head.append(
-      make(
-        "span",
-        { BTC: "₿", ETH: "Ξ", SOL: "≋", XRP: "X" }[coin],
-        `coin ${coin.toLowerCase()}`,
-      ),
-    );
-    node.type = "button";
-    node.dataset.symbol = ticker;
-    node.setAttribute("aria-pressed", String(ticker === state.symbol));
-  }
-  head.append(make("span", label, "metric-label"));
+function metric(label, value, foot) {
+  const node = make("div", null, "metric");
   node.append(
-    head,
+    make("span", label, "metric-label"),
     make("strong", value, "metric-value"),
     make("span", foot, "metric-foot"),
   );
   return node;
-}
-
-const cardNodes = new Map();
-function renderMarkets() {
-  for (const symbol of watchlist) {
-    let card = cardNodes.get(symbol);
-    if (!card) {
-      card = metric(
-        symbol.replace("_", " / "),
-        "—",
-        "Waiting for data",
-        symbol,
-      );
-      card.addEventListener("click", () => selectMarket(symbol));
-      cardNodes.set(symbol, card);
-      element("market-cards").append(card);
-    }
-    const market = state.markets.get(symbol) || {};
-    if (market.received_at)
-      card.dataset.receivedAt = String(market.received_at);
-    card.setAttribute("aria-pressed", String(symbol === state.symbol));
-    card.querySelector(".metric-value").textContent = price(market.last);
-    const foot = card.querySelector(".metric-foot");
-    foot.className = `metric-foot ${tone(market.change)}`;
-    foot.textContent =
-      market.change == null
-        ? "Waiting for data"
-        : `${signed(market.change, "%")} 24h`;
-  }
-  const table = element("market-table");
-  for (const market of state.markets.values()) {
-    let row = document.getElementById(`row-${market.symbol}`);
-    let button = row?.querySelector("button");
-    if (!row) {
-      row = make("tr");
-      row.id = `row-${market.symbol}`;
-      button = make("button", market.symbol.replace("_", " / "), "symbol-pick");
-      button.addEventListener("click", () => selectMarket(market.symbol));
-      table.append(row);
-    }
-    // Preserve the existing button and focus while updating the numeric cells.
-    if (!row.cells.length)
-      rowValues(row, [[button], ["—"], ["—"], ["—"], ["—"], ["—"]]);
-    row.cells[1].textContent = price(market.last);
-    row.cells[2].textContent = signed(market.change, "%");
-    row.cells[2].className = tone(market.change);
-    row.cells[3].textContent = price(market.mark);
-    row.cells[4].textContent = rate(market.funding);
-    const feed = make("span", null, "feed");
-    feed.append(
-      make("i", null, `dot ${market.stale ? "" : "online"}`),
-      document.createTextNode(market.stale ? "Stale" : "Live"),
-    );
-    row.cells[5].replaceChildren(feed);
-  }
-  const market = state.markets.get(state.symbol) || {};
-  element("market-title").textContent = state.symbol.replace("_", " / ");
-  element("details-symbol").textContent = state.symbol;
-  element("market-price").textContent = price(market.last);
-  const change = element("market-change");
-  change.textContent =
-    market.change == null ? "" : ` · ${signed(market.change, "%")} 24h`;
-  change.className = tone(market.change);
-  element("chart-time").textContent = market.ticker_at
-    ? `${market.stale ? "Stale · " : ""}${stamp(market.ticker_at / 1000)} UTC`
-    : "Waiting for market data";
-  detailRows("contract-details", [
-    ["Mark price", price(market.mark)],
-    ["Index price", price(market.index)],
-    [
-      "Best bid / ask",
-      !market.quote_stale && market.bid && market.ask
-        ? `${price(market.bid)} / ${price(market.ask)}`
-        : "—",
-    ],
-    ["Current funding", rate(market.funding)],
-    ["1h RSI trend", trendLabel(state.history?.trend_rsi)],
-    ["24h quote volume", format(market.volume, 0)],
-    [
-      "Quote source",
-      !market.quote_stale && market.quote_source && market.bid
-        ? market.quote_source
-        : "Unavailable",
-    ],
-  ]);
-}
-
-function renderBasis() {
-  const { fx, as_of: asOf, basis = [] } = state.snapshot || {};
-  element("fx-label").textContent =
-    `USD1 / USDT ${fx && asOf - fx.at <= 15000 ? format(fx.last, 5) : "—"}`;
-  element("basis-table").replaceChildren(
-    ...basis.map((item) =>
-      rowValues(make("tr"), [
-        [item.asset],
-        [signed(item.last_gap, " bp"), tone(item.last_gap)],
-        [signed(item.sell_usd1, " bp"), tone(item.sell_usd1)],
-        [signed(item.buy_usd1, " bp"), tone(item.buy_usd1)],
-      ]),
-    ),
-  );
 }
 
 function renderNode() {
@@ -256,23 +138,22 @@ function renderSnapshot(data) {
   const testWasActive = testWorkerActive(state.snapshot?.test_node);
   const historyWasAvailable = state.snapshot?.testnet_history_available;
   state.snapshot = data;
-  element("stop-backtest").disabled = !["starting", "running"].includes(
-    data.backtest_worker?.state,
-  );
-  state.markets = new Map(
-    data.markets.map((market) => [market.symbol, market]),
-  );
-  const ready = state.stream && data.markets.some((market) => !market.stale);
-  element("top-state").textContent = ready
-    ? "Gate feed live"
-    : state.stream
-      ? "Gate data unavailable"
-      : "Reconnecting to Gate";
-  element("rail-state").textContent = ready ? "Connected" : "Waiting for data";
-  for (const id of ["top-dot", "rail-dot"])
-    element(id).classList.toggle("online", ready);
-  renderMarkets();
-  if (state.view === "basis") renderBasis();
+  updateBacktestControls();
+  const active = Object.values(data.shadows).filter(shadowActive);
+  element("top-state").textContent = state.stream
+    ? "Connected"
+    : "Reconnecting";
+  element("top-dot").classList.toggle("online", state.stream);
+  element("rail-state").textContent = active.length
+    ? `${active.length} running`
+    : "No active tests";
+  element("rail-dot").classList.toggle("online", Boolean(active.length));
+  for (const link of document.querySelectorAll("[data-shadow]")) {
+    link.textContent = shadowActive(data.shadows[link.dataset.shadow])
+      ? "View run"
+      : "Shadow";
+  }
+  updateUploadActions();
   if (state.view === "shadow") renderShadow();
   if (state.view === "connection") {
     renderNode();
@@ -283,72 +164,7 @@ function renderSnapshot(data) {
   }
 }
 
-function selectMarket(symbol) {
-  if (state.symbol === symbol) return;
-  state.symbol = symbol;
-  if (watchlist.includes(symbol)) element("research-symbol").value = symbol;
-  renderMarkets();
-  loadHistory();
-}
-
-async function loadHistory(showLoading = true) {
-  historyRequest?.abort();
-  const controller = new AbortController();
-  historyRequest = controller;
-  const message = element("chart-message");
-  if (showLoading) {
-    state.history = null;
-    drawCharts();
-    message.textContent = "Loading Gate candles…";
-    message.hidden = false;
-  }
-  const params = new URLSearchParams({
-    symbol: state.symbol,
-    interval: state.interval,
-  });
-  try {
-    const result = await request(`/api/history?${params}`, {
-      signal: controller.signal,
-    });
-    if (controller.signal.aborted) return;
-    state.history = result;
-    renderMarkets();
-    message.hidden = result.candles.length > 0;
-    if (!message.hidden) message.textContent = "No closed candles returned.";
-    element("funding-list").replaceChildren(
-      ...result.funding.slice(0, 3).map((item) => {
-        const line = make("div", null, "funding-line");
-        line.append(
-          make("span", stamp(item.t)),
-          make("span", rate(item.r), tone(item.r)),
-        );
-        return line;
-      }),
-    );
-    if (!result.funding.length)
-      element("funding-list").textContent = "No funding records.";
-    drawCharts();
-  } catch (error) {
-    if (error.name === "AbortError" || controller.signal.aborted) return;
-    message.textContent = error.message;
-    message.hidden = false;
-    if (showLoading)
-      element("funding-list").textContent = "Funding history unavailable.";
-  }
-}
-
-function trendLabel(value) {
-  if (value == null) return "—";
-  const bias =
-    Number(value) >= 55 ? "Long" : Number(value) <= 45 ? "Short" : "Neutral";
-  return `${format(value, 1)} · ${bias}`;
-}
-
-function chart(
-  id,
-  values,
-  { candles = false, floor, ceiling, field = "c", thresholds = [] } = {},
-) {
+function chart(id, values, field) {
   const canvas = element(id);
   const { width, height } = canvas.getBoundingClientRect();
   if (!width || !height) return;
@@ -360,23 +176,33 @@ function chart(
   const data = values.filter(
     (item) => item[field] != null && Number.isFinite(Number(item[field])),
   );
-  if (data.length < 2) return;
-  const lows = data.map((item) => Number(candles ? item.l : item[field]));
-  const highs = data.map((item) => Number(candles ? item.h : item[field]));
-  const min = Math.min(...lows),
-    max = Math.max(...highs);
-  const padding = Math.max((max - min) * 0.11, Math.abs(min) * 0.0001, 0.00001);
-  const low = floor ?? min - padding,
-    high = ceiling ?? max + padding;
-  const top = 10,
+  if (!data.length) return;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const item of data) {
+    min = Math.min(min, Number(item[field]));
+    max = Math.max(max, Number(item[field]));
+  }
+  const padding = Math.max((max - min) * 0.11, Math.abs(min) * 0.00001, 0.01);
+  const low = min - padding,
+    high = max + padding;
+  ctx.font = "11px ui-monospace, monospace";
+  const top = 12,
     left = 10,
-    bottom = height - 23,
-    right = width - (thresholds.length ? 27 : 59);
-  const x = (i) => left + ((i + 0.5) * (right - left)) / data.length;
+    bottom = height - 26;
+  const right =
+    width -
+    Math.max(
+      ctx.measureText(format(low)).width,
+      ctx.measureText(format(high)).width,
+    ) -
+    16;
+  const span = data.at(-1).t - data[0].t;
+  const x = (i) =>
+    left + (span ? (data[i].t - data[0].t) / span : 0) * (right - left);
   const y = (value) =>
     bottom - ((Number(value) - low) * (bottom - top)) / (high - low);
-  ctx.font = "10px ui-monospace, monospace";
-  ctx.fillStyle = "#95a39c";
+  ctx.fillStyle = "#a0aca7";
   for (let i = 0; i < 5; i++) {
     const value = low + ((high - low) * i) / 4;
     ctx.strokeStyle = "#293134";
@@ -384,88 +210,140 @@ function chart(
     ctx.moveTo(left, y(value));
     ctx.lineTo(right, y(value));
     ctx.stroke();
-    ctx.fillText(price(value), right + 5, y(value) + 4);
+    ctx.fillText(format(value), right + 8, y(value) + 4);
   }
-  for (const threshold of thresholds) {
+  if (field === "pnl" && low < 0 && high > 0) {
     ctx.strokeStyle = "#71845c";
     ctx.setLineDash([4, 5]);
     ctx.beginPath();
-    ctx.moveTo(left, y(threshold));
-    ctx.lineTo(right, y(threshold));
+    ctx.moveTo(left, y(0));
+    ctx.lineTo(right, y(0));
     ctx.stroke();
     ctx.setLineDash([]);
   }
-  if (candles) {
-    const bodyWidth = Math.max(1.2, ((right - left) / data.length) * 0.62);
-    data.forEach((item, i) => {
-      const color = Number(item.c) >= Number(item.o) ? "#ace681" : "#ed8790";
-      ctx.strokeStyle = ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.moveTo(x(i), y(item.h));
-      ctx.lineTo(x(i), y(item.l));
-      ctx.stroke();
-      ctx.fillRect(
-        x(i) - bodyWidth / 2,
-        Math.min(y(item.o), y(item.c)),
-        bodyWidth,
-        Math.max(1.2, Math.abs(y(item.o) - y(item.c))),
-      );
-    });
-  } else {
-    ctx.beginPath();
-    data.forEach((item, i) =>
-      i ? ctx.lineTo(x(i), y(item[field])) : ctx.moveTo(x(i), y(item[field])),
-    );
-    ctx.strokeStyle = "#bde980";
-    ctx.lineWidth = 1.7;
-    ctx.stroke();
-    ctx.lineTo(x(data.length - 1), bottom);
-    ctx.lineTo(x(0), bottom);
-    ctx.closePath();
-    const gradient = ctx.createLinearGradient(0, top, 0, bottom);
-    gradient.addColorStop(0, "#bde98035");
-    gradient.addColorStop(1, "#bde98005");
-    ctx.fillStyle = gradient;
-    ctx.fill();
-  }
-  ctx.fillStyle = "#95a39c";
-  const count = width < 420 ? 3 : 5;
+  ctx.beginPath();
+  data.forEach((item, i) =>
+    i ? ctx.lineTo(x(i), y(item[field])) : ctx.moveTo(x(i), y(item[field])),
+  );
+  ctx.strokeStyle = "#cbf683";
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
+  ctx.lineTo(x(data.length - 1), bottom);
+  ctx.lineTo(x(0), bottom);
+  ctx.closePath();
+  const gradient = ctx.createLinearGradient(0, top, 0, bottom);
+  gradient.addColorStop(0, "#bde98035");
+  gradient.addColorStop(1, "#bde98005");
+  ctx.fillStyle = gradient;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x(data.length - 1), y(data.at(-1)[field]), 3, 0, Math.PI * 2);
+  ctx.fillStyle = "#cbf683";
+  ctx.fill();
+  ctx.fillStyle = "#a0aca7";
+  const count = span
+    ? Math.min(6, Math.max(2, Math.floor((right - left) / 88)))
+    : 1;
+  let previous;
   for (let j = 0; j < count; j++) {
-    const i = Math.round((j * (data.length - 1)) / (count - 1));
-    const date = new Date(Number(data[i].t) * 1000);
-    const label = `${String(date.getUTCDate()).padStart(2, "0")}/${String(date.getUTCMonth() + 1).padStart(2, "0")} ${String(date.getUTCHours()).padStart(2, "0")}:${String(date.getUTCMinutes()).padStart(2, "0")}`;
+    const fraction = j / Math.max(1, count - 1);
+    const iso = new Date((data[0].t + span * fraction) * 1000).toISOString();
+    const label = span < 86400 ? iso.slice(11, 19) : iso.slice(0, 10);
+    if (label === previous) continue;
+    previous = label;
     ctx.fillText(
       label,
-      Math.min(right - 38, Math.max(left, x(i) - 30)),
+      Math.max(left, left + (right - left) * fraction - 30),
       height - 6,
     );
   }
 }
 
 function drawCharts() {
-  chart("market-chart", state.history?.candles || [], { candles: true });
-  if (state.result) {
-    chart("equity-chart", state.result.curve);
-    chart("rsi-chart", state.result.curve, {
-      field: "rsi",
-      floor: 0,
-      ceiling: 100,
-      thresholds: [45, 55],
-    });
+  if (state.view === "research" && state.result)
+    chart(
+      "equity-chart",
+      state.result.curve,
+      state.result.performance ? "pnl" : "c",
+    );
+  if (state.view === "shadow") {
+    chart("shadow-chart", shadowJournal.points, "equity");
+    element("shadow-chart-message").hidden = Boolean(
+      shadowJournal.points.length,
+    );
   }
+}
+
+const percent = (n) => (n == null ? "—" : format(Number(n) * 100) + "%");
+
+function duration(seconds) {
+  if (seconds == null) return "—";
+  const n = Math.round(Number(seconds));
+  if (n < 60) return n + "s";
+  const h = Math.floor(n / 3600);
+  return (h ? h + "h " : "") + Math.floor((n % 3600) / 60) + "m";
+}
+
+function renderPerformance(result) {
+  const p = result.performance;
+  element("performance").hidden = !p;
+  if (!p) return;
+  detailRows("risk-metrics", [
+    ["Net return", percent(p.return)],
+    ["APY", percent(p.apy)],
+    ["Sharpe ratio", format(p.sharpe)],
+    ["Annual volatility", percent(p.annual_vol)],
+    ["Worst hour", percent(p.worst_hour)],
+    ["Worst day", percent(p.worst_day)],
+    ["Best day", percent(p.best_day)],
+    ["Return at 15 bp per side", percent(p.stress_return)],
+  ]);
+  detailRows("activity-metrics", [
+    ["Win rate", percent(p.win_rate)],
+    ["Profit factor", format(p.profit_factor)],
+    ["Average P&L · USDT", signed(p.avg_trade, "", 4)],
+    ["Volume · USDT", format(p.volume)],
+    ["Turnover", p.turnover == null ? "—" : format(p.turnover) + "×"],
+    ["Average hold", duration(p.avg_hold_s)],
+    ["Shortest hold", duration(p.min_hold_s)],
+    ["Longest hold", duration(p.max_hold_s)],
+  ]);
+  detailRows("cost-metrics", [
+    ["Starting equity · USDT", format(p.starting_usdt)],
+    ["Ending equity · USDT", format(p.ending_usdt)],
+    ["Trading fees · USDT", format(result.commission, 4)],
+    ["Funding · USDT", signed(result.funding, "", 4)],
+    ["Fee per side", rate(result.taker_rate)],
+    ["Slippage per side", rate(result.slippage_rate)],
+    ["Net at 15 bp · USDT", signed(result.stress_net)],
+    ["Missing frames", format(result.missing_frames, 0)],
+  ]);
 }
 
 function renderBacktest(result) {
   const status = element("research-status");
   status.classList.remove("error");
-  const portfolio = Boolean(result.strategy);
   state.result = result;
   element("research-results").hidden = false;
-  status.textContent = `${result.symbol} · ${stamp(result.start)} to ${stamp(result.end)} UTC · Simulated fills`;
+  const scenario = result.scenario_label ? " · " + result.scenario_label : "";
+  status.textContent =
+    result.symbol +
+    scenario +
+    " · " +
+    stamp(result.start) +
+    " to " +
+    stamp(result.end) +
+    " UTC · Simulated fills";
+  status.classList.toggle("warning", Boolean(result.depleted_at));
+  if (result.depleted_at)
+    status.textContent +=
+      " · Capital exhausted " +
+      stamp(result.depleted_at) +
+      " UTC. Trading stopped.";
   const pnl = metric(
     "Net P&L",
     signed(result.net, " USDT"),
-    `${format(result.commission)} USDT in fees`,
+    format(result.commission) + " USDT in fees",
   );
   pnl
     .querySelector(".metric-value")
@@ -475,76 +353,38 @@ function renderBacktest(result) {
     metric(
       "Closed trades",
       format(result.trade_count, 0),
-      `${result.wins} profitable`,
+      result.wins + " profitable",
     ),
-    metric(
-      "Max drawdown",
-      `${format(Number(result.drawdown) * 100)}%`,
-      "Marked equity",
-    ),
+    metric("Max drawdown", percent(result.drawdown), "Marked equity"),
     metric(
       "Funding",
       signed(result.funding, " USDT"),
-      portfolio
-        ? `${result.missing_frames} missing market frames`
-        : `${result.shock_blocks} entries blocked by shock filter`,
+      "Cumulative · signed USDT",
     ),
   );
-  const trend = Number(result.trend_rsi);
-  const details = element("trend-details");
-  element("rsi-chart").parentElement.hidden = portfolio;
-  element("research-detail-title").textContent = portfolio
-    ? "Portfolio attribution"
-    : "Trend protection";
-  element("research-detail-subtitle").textContent = portfolio
-    ? "Net P&L by contract · USDT"
-    : "Closed one-hour candles";
-  if (portfolio) {
-    details.replaceChildren(
-      ...Object.entries(result.instruments).map(([symbol, costs]) =>
-        make("p", `${symbol} · ${signed(costs.net, " USDT")}`, tone(costs.net)),
-      ),
-    );
-    details.append(
-      make("p", `Higher slippage case · ${signed(result.stress_net, " USDT")}`),
-    );
-    if (result.holdout)
-      details.append(
-        make("p", `Last 30 days · ${signed(result.holdout.net, " USDT")}`),
-      );
-    details.append(
-      make(
-        "p",
-        "Next-bar taker fills with fixed slippage. Published fee schedule and settled funding.",
-      ),
-    );
-  } else
-    details.replaceChildren(
-      make("strong", format(result.trend_rsi, 1)),
-      make(
-        "p",
-        trend >= 55
-          ? "Long bias"
-          : trend <= 45
-            ? "Short bias"
-            : "Neutral · no new entries",
-      ),
-    );
-  const trades = result.trades
-    .slice()
-    .reverse()
-    .map((trade) =>
-      rowValues(make("tr"), [
-        [stamp(trade.closed)],
-        [trade.symbol || result.symbol],
-        [trade.side, trade.side === "Long" ? "up" : "down"],
-        [trade.reason],
-        [format(trade.fee)],
-        [signed(trade.funding)],
-        [signed(trade.net), tone(trade.net)],
-      ]),
-    );
-  if (!trades.length) {
+  renderPerformance(result);
+  const title = result.performance ? "Cumulative net P&L" : "Equity curve";
+  element("curve-title").textContent = title + " · USDT";
+  element("equity-chart").setAttribute("aria-label", title + " in USDT");
+  element("research-detail-title").textContent = "Run configuration";
+  element("research-detail-subtitle").textContent = result.symbol;
+  element("trend-details").replaceChildren(
+    ...Object.entries(result.options || {}).map(([k, v]) =>
+      make("p", k + " · " + v),
+    ),
+    ...(result.history
+      ? [
+          make("p", format(result.history.inserted, 0) + " new local records"),
+          make(
+            "p",
+            format(result.history.requests, 0) + " public data requests",
+          ),
+        ]
+      : []),
+  );
+  const table = element("trade-table");
+  table.replaceChildren();
+  if (!result.trades.length) {
     const empty = make(
       "td",
       "No qualifying trades in the selected window.",
@@ -553,17 +393,59 @@ function renderBacktest(result) {
     empty.colSpan = 7;
     const row = make("tr");
     row.append(empty);
-    trades.push(row);
+    table.append(row);
   }
-  element("trade-table").replaceChildren(...trades);
+  showMoreTrades();
   drawCharts();
+}
+
+function showMoreTrades() {
+  const result = state.result;
+  const table = element("trade-table");
+  const count = result.trades.length;
+  const offset = count ? table.rows.length : 0;
+  const trades = result.trades.slice(
+    Math.max(0, count - offset - 100),
+    count - offset,
+  );
+  for (const trade of trades.reverse()) {
+    rowValues(table.insertRow(), [
+      [stamp(trade.closed)],
+      [trade.symbol || result.symbol],
+      [
+        trade.side,
+        trade.side === "Long" ? "up" : trade.side === "Short" ? "down" : "",
+      ],
+      [trade.reason],
+      [format(trade.fee, 4)],
+      [signed(trade.funding, "", 4)],
+      [signed(trade.net, "", 4), tone(trade.net)],
+    ]);
+  }
+  element("trade-count").textContent =
+    offset +
+    trades.length +
+    " of " +
+    format(count, 0) +
+    " trades · newest first · USDT";
+  element("more-trades").hidden = offset + trades.length >= count;
 }
 
 async function refreshBacktests() {
   try {
-    const rows = await request("/api/backtest");
+    const strategy = element("research-strategy").value;
+    const rows = strategy
+      ? await request("/api/backtest?" + new URLSearchParams({ strategy }))
+      : [];
+    if (strategy !== element("research-strategy").value) return;
     const select = element("backtest-history");
     const selected = select.value;
+    const scenarios = new Map(
+      Array.from(element("research-scenario").options, (o) => [
+        o.value,
+        o.text,
+      ]),
+    );
     const placeholder = make("option", "Select a completed run");
     placeholder.value = "";
     select.replaceChildren(
@@ -571,7 +453,15 @@ async function refreshBacktests() {
       ...rows.map((row) => {
         const option = make(
           "option",
-          `${row.symbol} · ${stamp(row.end)} UTC · ${signed(row.net, " USDT")}`,
+          [
+            row.symbol,
+            scenarios.get(row.scenario),
+            stamp(row.created ? row.created / 1000 : row.end) + " UTC",
+            signed(row.net, " USDT"),
+            describeOptions(row.options),
+          ]
+            .filter(Boolean)
+            .join(" · "),
         );
         option.value = row.id;
         return option;
@@ -589,7 +479,11 @@ async function showStoredBacktest() {
   if (!id) return;
   try {
     const data = await request(`/api/backtest/${encodeURIComponent(id)}`);
-    if (select.value === id) renderBacktest(data);
+    if (
+      select.value === id &&
+      data.strategy === element("research-strategy").value
+    )
+      renderBacktest(data);
   } catch (error) {
     element("research-status").textContent = error.message;
   }
@@ -597,17 +491,21 @@ async function showStoredBacktest() {
 
 async function runBacktest(event) {
   event.preventDefault();
-  const button = element("run-backtest");
   const status = element("research-status");
-  button.disabled = true;
+  backtestBusy = true;
   status.classList.remove("error");
-  status.textContent = "Loading Gate candles and running the simulation…";
+  status.classList.remove("warning");
+  status.textContent = "Loading local history and replaying the scenario…";
+  element("research-results").hidden = true;
+  element("backtest-history").disabled = true;
   const params = new URLSearchParams({
     strategy: element("research-strategy").value,
-    symbol: element("research-symbol").value,
-    days: element("research-days").value,
+    scenario: element("research-scenario").value,
   });
   try {
+    for (const [name, value] of new FormData(element("backtest-form")))
+      if (name.startsWith("option.")) params.append(name, value);
+    updateBacktestControls();
     const result = await request(`/api/backtest?${params}`, { method: "POST" });
     renderBacktest(result);
     await refreshBacktests();
@@ -617,7 +515,9 @@ async function runBacktest(event) {
     status.classList.add("error");
     element("research-results").hidden = true;
   } finally {
-    button.disabled = false;
+    backtestBusy = false;
+    updateBacktestControls();
+    element("backtest-history").disabled = false;
   }
 }
 
@@ -755,7 +655,8 @@ async function refreshTestHistory() {
   try {
     const { orders, fills } = await request("/api/test-history");
     status.hidden = Boolean(orders.length || fills.length);
-    if (!status.hidden) status.textContent = "No testnet orders have been reconciled yet.";
+    if (!status.hidden)
+      status.textContent = "No testnet orders have been reconciled yet.";
     element("testnet-orders").replaceChildren(
       ...orders.map((entry) =>
         rowValues(make("tr"), [
@@ -792,63 +693,127 @@ async function refreshTestHistory() {
 }
 
 async function loadShadowRuns() {
+  const strategy = element("shadow-strategy").value;
+  if (!strategy) return;
   try {
-    state.shadowRuns = await request("/api/shadow");
+    const runs = await request(
+      "/api/shadow?" + new URLSearchParams({ strategy }),
+    );
+    if (strategy !== element("shadow-strategy").value) return;
+    state.shadowRuns = runs;
     const select = element("shadow-runs");
     const previous = select.value;
-    const options = state.shadowRuns.map((run) => {
-      const option = make(
-        "option",
-        `${run.strategy} · ${stamp(run.started / 1000)} UTC`,
+    const active = state.snapshot?.shadows?.[strategy];
+    const options = runs
+      .filter((run) => run.id !== active?.id)
+      .map(
+        (run) =>
+          new Option(
+            [
+              stamp(run.started / 1000) + " UTC",
+              run.state,
+              signed(run.net, " USDT"),
+              describeOptions(run.options),
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            run.id,
+          ),
       );
-      option.value = run.id;
-      return option;
-    });
-    const current = make("option", "Current run");
-    current.value = "";
-    select.replaceChildren(current, ...options);
-    if (options.some((option) => option.value === previous))
-      select.value = previous;
+    select.replaceChildren(
+      new Option(active ? "Latest run" : "Select a recorded run", ""),
+      ...options,
+    );
+    if (options.some((r) => r.value === previous)) select.value = previous;
+    element("shadow-history").hidden = !options.length;
     renderShadow();
   } catch (error) {
-    element("shadow-status").textContent = error.message;
+    if (strategy !== element("shadow-strategy").value) return;
+    shadowError = error.message;
+    renderShadow();
   }
+}
+
+function shadowEventSummary(kind, payload, samples) {
+  if (kind === "configuration")
+    return describeOptions(payload.options) || "Default settings";
+  if (kind === "equity") {
+    if (payload.equity == null) return "Equity unavailable";
+    const count =
+      samples > 1 ? ` · ${format(samples, 0)} unchanged samples` : "";
+    return `${format(payload.equity)} USDT${count}`;
+  }
+  if (kind === "fill")
+    return `${payload.symbol} · ${payload.side} · ${payload.quantity} @ ${payload.price}`;
+  if (kind === "funding")
+    return `${payload.symbol} · ${signed(payload.cash, " USDT")}`;
+  if (payload.reason) return payload.reason;
+  if (payload.error) return `${payload.symbol} · ${payload.error}`;
+  return payload.symbol || "—";
+}
+
+function appendShadowEvents(cursor, rows) {
+  const table = element("shadow-journal");
+  for (const { seq, at, kind, payload, equity: mark } of rows) {
+    const value = mark ?? (kind === "equity" ? payload.equity : null);
+    if (value != null) cursor.points.push({ t: at / 1000, equity: value });
+    if (kind === "signal") {
+      cursor.signals++;
+      cursor.lastSignal = { at, payload };
+    }
+
+    // Group consecutive identical marks without hiding intervening signals or fills
+    const equity = kind === "equity" ? payload.equity : null;
+    if (equity != null) cursor.samples++;
+    if (equity != null && equity === cursor.equity) {
+      cursor.unchanged++;
+      table.firstElementChild.remove();
+    } else {
+      cursor.unchanged = 1;
+    }
+    cursor.equity = equity;
+    table.prepend(
+      rowValues(make("tr"), [
+        [stamp(at / 1000)],
+        [kind.replaceAll("_", " ")],
+        [shadowEventSummary(kind, payload, cursor.unchanged)],
+      ]),
+    );
+    cursor.after = seq;
+  }
+  while (table.children.length > 40) table.lastElementChild.remove();
 }
 
 async function refreshShadowJournal(id) {
   if (shadowJournal.id !== id) {
-    shadowJournal = { id, after: 0, busy: false };
+    shadowJournal = {
+      id,
+      after: 0,
+      busy: false,
+      signals: 0,
+      samples: 0,
+      points: [],
+    };
+    drawCharts();
     element("shadow-journal").replaceChildren();
   }
   const cursor = shadowJournal;
   if (!id || cursor.busy) return;
   cursor.busy = true;
   try {
-    const rows = await request(
-      `/api/shadow/${encodeURIComponent(id)}/events?after=${cursor.after}`,
-    );
-    if (shadowJournal !== cursor) return;
-    const table = element("shadow-journal");
-    for (const { seq, at, kind, payload } of rows) {
-      const summary =
-        kind === "fill"
-          ? `${payload.symbol} · ${payload.side} · ${payload.quantity} @ ${payload.price}`
-          : kind === "funding"
-            ? `${payload.symbol} · ${signed(payload.cash, " USDT")}`
-            : payload.reason ||
-              (payload.error
-                ? `${payload.symbol} · ${payload.error}`
-                : payload.symbol || "—");
-      table.prepend(
-        rowValues(make("tr"), [
-          [stamp(at / 1000)],
-          [kind.replaceAll("_", " ")],
-          [summary],
-        ]),
+    // Drain complete pages before drawing the time series
+    const initial = cursor.points.length;
+    const pageSize = 500; // ShadowStore.events
+    let rows;
+    do {
+      rows = await request(
+        `/api/shadow/${encodeURIComponent(id)}/events?after=${cursor.after}`,
       );
-      cursor.after = seq;
-    }
-    while (table.children.length > 40) table.lastElementChild.remove();
+      if (shadowJournal !== cursor) return;
+      appendShadowEvents(cursor, rows);
+    } while (rows.length === pageSize);
+    if (cursor.points.length !== initial) drawCharts();
+    return cursor;
   } catch (error) {
     if (shadowJournal === cursor)
       element("shadow-status").textContent = error.message;
@@ -857,23 +822,68 @@ async function refreshShadowJournal(id) {
   }
 }
 
+function shadowActive(run) {
+  return run && !["stopped", "interrupted", "failed"].includes(run.state);
+}
+
 function renderShadow() {
-  const selected = element("shadow-strategy").value;
-  const live = state.snapshot?.shadows?.[selected];
-  const active =
-    live && !["stopped", "interrupted", "failed"].includes(live.state);
-  element("shadow-start").disabled = shadowBusy || Boolean(active);
-  element("shadow-stop").disabled = shadowBusy || !active;
+  const strategy = element("shadow-strategy");
   const chosen = element("shadow-runs").value;
-  const run = chosen
-    ? Object.values(state.snapshot?.shadows || {}).find(
-        (item) => item.id === chosen,
-      ) || state.shadowRuns?.find((item) => item.id === chosen)
-    : live;
-  if (run && !shadowBusy)
-    element("shadow-status").textContent =
-      `${run.state} · ${run.reason}${run.capture?.error ? ` · Tape: ${run.capture.error}` : run.capture?.dropped ? ` · ${run.capture.dropped} capture events dropped` : ""}`;
+  const runs = state.snapshot?.shadows;
+  const live = runs?.[strategy.value];
+  const active = shadowActive(live);
+  const locked = shadowBusy || Boolean(active);
+  const fields = element("shadow-parameters");
+  fields.hidden = Boolean(active) || !fields.elements.length;
+  element("shadow-start").hidden = Boolean(active);
+  element("shadow-stop").hidden = !active;
+  element("shadow-stop").textContent = active ? "Stop shadow" : "Stop";
+  strategy.disabled = shadowBusy;
+  element("shadow-start").disabled = locked || !strategy.value || !catalogReady;
+  element("shadow-stop").disabled =
+    shadowBusy || !active || Boolean(chosen && chosen !== live?.id);
+  fields.disabled = locked;
+  if (active && live.options) {
+    for (const input of fields.elements) {
+      const key = input.name.slice("option.".length);
+      if (Object.hasOwn(live.options, key)) input.value = live.options[key];
+    }
+  }
+  const run =
+    chosen && chosen !== live?.id
+      ? state.shadowRuns.find(
+          (item) => item.id === chosen && item.strategy === strategy.value,
+        )
+      : live;
+  const status = element("shadow-status");
+  element("shadow-results").hidden = !run;
+  if (!shadowBusy) {
+    status.classList.toggle(
+      "error",
+      Boolean(shadowError) || run?.state === "failed",
+    );
+    status.textContent =
+      shadowError ||
+      (run
+        ? `${run.state} · ${run.reason}`
+        : strategy.value
+          ? "Start a shadow test or choose a recorded run."
+          : strategy.options.length > 1
+            ? "Choose a strategy to configure a shadow test."
+            : "Import a strategy in Strategies to start a shadow test.");
+  }
   if (run) {
+    element("shadow-period").textContent =
+      `Started ${stamp(run.started / 1000)} UTC · Journal and minute samples`;
+    detailRows("shadow-settings", [
+      ["Strategy", strategy.selectedOptions[0].text],
+      ["State", run.state],
+      ...Object.entries(run.options || {}).map(([name, value]) => [
+        fields.elements.namedItem("option." + name)?.labels?.[0].firstChild
+          .textContent || name,
+        value,
+      ]),
+    ]);
     const fundingDue = run.funding_due || [];
     element("shadow-metrics").replaceChildren(
       metric("Net P&L", signed(run.net, " USDT"), "Simulated"),
@@ -908,7 +918,8 @@ function renderShadow() {
       ...run.symbols.map((symbol) => {
         const row = positions[symbol] || {};
         const quantity = Number(row.quantity ?? 0);
-        const direction = quantity > 0 ? "Long" : quantity < 0 ? "Short" : "Flat";
+        const direction =
+          quantity > 0 ? "Long" : quantity < 0 ? "Short" : "Flat";
         const fee = run.fees[symbol];
         return rowValues(make("tr"), [
           [symbol],
@@ -920,38 +931,51 @@ function renderShadow() {
               : "Awaiting API rates",
           ],
           [signed(row.commission)],
-          [fundingDue.includes(symbol) ? "Settlement pending" : signed(row.funding)],
+          [
+            fundingDue.includes(symbol)
+              ? "Settlement pending"
+              : signed(row.funding),
+          ],
           [signed(row.net), tone(row.net)],
         ]);
       }),
     );
+    if (!run.symbols.length) {
+      const cell = element("shadow-positions").insertRow().insertCell();
+      cell.colSpan = 7;
+      cell.textContent = "No open positions";
+    }
   } else {
     element("shadow-metrics").replaceChildren();
     element("shadow-positions").replaceChildren();
-    if (!shadowBusy)
-      element("shadow-status").textContent =
-        "Start this strategy or select a recorded run.";
   }
-  refreshShadowJournal(run?.id ?? null);
+  return refreshShadowJournal(run?.id ?? null);
 }
 
 async function controlShadow(action) {
+  const strategy = element("shadow-strategy").value;
+  const params = new URLSearchParams({ strategy });
+  if (action === "start") {
+    for (const [name, value] of new FormData(element("shadow-form"))) {
+      if (name.startsWith("option.")) params.append(name, value);
+    }
+  }
+  shadowError = "";
   shadowBusy = true;
   renderShadow();
   const status = element("shadow-status");
   status.textContent =
     action === "start" ? "Starting shadow…" : "Stopping shadow…";
   try {
-    const strategy = element("shadow-strategy").value;
-    const run = await request(
-      `/api/shadow/control/${action}?${new URLSearchParams({ strategy })}`,
-      { method: "POST" },
-    );
-    if (state.snapshot?.shadows) state.snapshot.shadows[strategy] = run;
+    const run = await request(`/api/shadow/control/${action}?${params}`, {
+      method: "POST",
+    });
+    state.snapshot ??= { shadows: {} };
+    state.snapshot.shadows[strategy] = run;
     element("shadow-runs").value = "";
     await loadShadowRuns();
   } catch (error) {
-    status.textContent = error.message;
+    shadowError = error.message;
   } finally {
     shadowBusy = false;
     renderShadow();
@@ -960,7 +984,7 @@ async function controlShadow(action) {
 
 function navigate() {
   const name = location.hash.slice(1);
-  state.view = Object.hasOwn(views, name) ? name : "markets";
+  state.view = Object.hasOwn(views, name) ? name : "strategies";
   for (const [id] of Object.entries(views)) {
     element(id).hidden = id !== state.view;
     const link = document.querySelector(`[data-view="${id}"]`);
@@ -968,7 +992,6 @@ function navigate() {
     else link.removeAttribute("aria-current");
   }
   element("breadcrumb").textContent = views[state.view];
-  if (state.view === "basis") renderBasis();
   if (state.view === "research") refreshBacktests();
   if (state.view === "shadow") {
     loadShadowRuns();
@@ -981,16 +1004,6 @@ function navigate() {
   drawCharts();
 }
 
-element("periods").addEventListener("click", (event) => {
-  const button = event.target.closest("[data-period]");
-  if (!button || button.dataset.period === state.interval) return;
-  state.interval = button.dataset.period;
-  for (const item of element("periods").querySelectorAll("button")) {
-    item.classList.toggle("active", item === button);
-    item.setAttribute("aria-pressed", String(item === button));
-  }
-  loadHistory();
-});
 element("backtest-form").addEventListener("submit", runBacktest);
 element("stop-backtest").addEventListener("click", async () => {
   element("stop-backtest").disabled = true;
@@ -1008,20 +1021,61 @@ element("shadow-form").addEventListener("submit", (event) => {
   controlShadow("start");
 });
 element("shadow-stop").addEventListener("click", () => controlShadow("stop"));
-element("shadow-runs").addEventListener("change", renderShadow);
-element("shadow-strategy").addEventListener("change", () => {
-  element("shadow-runs").value = "";
+element("shadow-runs").addEventListener("change", () => {
+  shadowError = "";
   renderShadow();
 });
-element("research-strategy").addEventListener("change", () => {
-  const scalp = element("research-strategy").value === "scalp";
-  const contract = element("research-symbol");
-  const days = element("research-days");
-  contract.disabled = !scalp;
-  days.querySelector('[value="90"]').hidden = scalp;
-  if (scalp && days.value === "90") days.value = "14";
-  element("scalp-model").hidden = !scalp;
+element("shadow-strategy").addEventListener("change", () => {
+  shadowError = "";
+  state.shadowRuns = [];
+  element("shadow-runs").value = "";
+  element("shadow-history").hidden = true;
+  buildParameters("shadow");
+  renderShadow();
+  loadShadowRuns();
 });
+function updateScenario() {
+  const choice = element("research-scenario").selectedOptions[0];
+  element("research-window").textContent =
+    stamp(choice.dataset.start) +
+    " – " +
+    stamp(choice.dataset.end) +
+    " UTC · End exclusive";
+}
+function updateBacktestControls() {
+  const strategy = element("research-strategy");
+  const worker = state.snapshot?.backtest_worker;
+  const active = ["starting", "running", "stopping"].includes(worker?.state);
+  strategy.disabled = backtestBusy;
+  element("research-scenario").disabled = backtestBusy;
+  element("research-parameters").disabled = backtestBusy;
+  element("run-backtest").disabled =
+    !strategy.value || !catalogReady || backtestBusy || active;
+  element("stop-backtest").disabled =
+    !active ||
+    worker.strategy !== strategy.value ||
+    worker.state === "stopping";
+}
+element("research-strategy").addEventListener("change", () => {
+  state.result = null;
+  element("research-results").hidden = true;
+  element("backtest-history").value = "";
+  const strategy = element("research-strategy");
+  const status = element("research-status");
+  status.classList.remove("error", "warning");
+  status.textContent =
+    strategy.options.length === 1
+      ? "Import a strategy with backtest support in Strategies."
+      : strategy.value
+        ? "Choose the settings and scenario for this backtest."
+        : "Choose a strategy to configure a backtest.";
+  buildParameters("research");
+  updateBacktestControls();
+  refreshBacktests();
+});
+element("research-scenario").addEventListener("change", updateScenario);
+element("more-trades").addEventListener("click", showMoreTrades);
+updateScenario();
 element("download-backtest").addEventListener("click", () => {
   if (!state.result) return;
   const url = URL.createObjectURL(
@@ -1031,7 +1085,8 @@ element("download-backtest").addEventListener("click", () => {
   );
   const link = make("a");
   link.href = url;
-  link.download = `gate-${state.result.strategy || "scalp"}-${state.result.end}.json`;
+  const name = state.result.strategy || state.result.symbol;
+  link.download = `gate-${name}-${state.result.scenario || state.result.end}-${state.result.id}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
@@ -1056,12 +1111,6 @@ stream.onerror = () => {
   state.stream = false;
   if (state.snapshot) renderSnapshot(state.snapshot);
 };
-renderMarkets();
-navigate();
-loadHistory();
-setInterval(() => {
-  if (state.view === "markets") loadHistory(false);
-}, 30000);
 setInterval(() => {
   if (
     state.view === "connection" &&
@@ -1071,3 +1120,383 @@ setInterval(() => {
   )
     account({ background: true });
 }, 4000);
+
+function describeOptions(options) {
+  return Object.entries(options || {})
+    .map(([key, value]) => key + " = " + value)
+    .join(", ");
+}
+
+function buildParameters(view) {
+  const strategy = element(view + "-strategy").value;
+  const owner = state.packages.find(
+    (p) => p.loaded && Object.hasOwn(p.variants, strategy),
+  );
+  const fields = element(view + "-parameters");
+  fields.replaceChildren(make("legend", "Parameters"));
+  for (const [key, spec] of Object.entries(owner?.parameters || {})) {
+    const label = make("label", spec.label);
+    const choices = spec.kind === "boolean" ? ["true", "false"] : spec.choices;
+    const input = make(choices.length ? "select" : "input");
+    if (choices.length) {
+      for (const choice of choices) input.add(new Option(choice, choice));
+    } else if (spec.kind === "integer" || spec.kind === "decimal") {
+      input.type = "number";
+      input.step = spec.step ?? (spec.kind === "integer" ? "1" : "any");
+      if (spec.minimum != null) input.min = spec.minimum;
+      if (spec.maximum != null) input.max = spec.maximum;
+      const domain = [
+        spec.minimum == null ? "" : "Min " + spec.minimum,
+        spec.maximum == null ? "" : "Max " + spec.maximum,
+        spec.step == null ? "" : "Step " + spec.step,
+      ].filter(Boolean);
+      if (domain.length) label.append(make("small", domain.join(" · ")));
+    } else input.maxLength = 256;
+    input.name = "option." + key;
+    input.value = spec.default;
+    input.required = true;
+    label.append(input);
+    fields.append(label);
+  }
+  fields.hidden = !fields.elements.length;
+}
+
+function actionButton(label, action, primary = false) {
+  const button = make(
+    "button",
+    label,
+    "button " + (primary ? "primary" : "secondary"),
+  );
+  button.type = "button";
+  button.addEventListener("click", action);
+  return button;
+}
+
+function openVariant(view, key) {
+  const select = element(view + "-strategy");
+  if (!select.disabled && select.value !== key) {
+    select.value = key;
+    select.dispatchEvent(new Event("change"));
+  }
+  location.hash = view;
+}
+
+function updateUploadActions() {
+  for (const entry of document.querySelectorAll("[data-upload-variants]")) {
+    const busy = entry.dataset.uploadVariants
+      .split(" ")
+      .some(
+        (key) =>
+          key &&
+          (shadowActive(state.snapshot?.shadows?.[key]) ||
+            state.snapshot?.backtest_worker?.strategy === key),
+      );
+    entry.querySelector(".upload-busy").hidden = !busy;
+    for (const button of entry.querySelectorAll(".edit-upload"))
+      button.disabled = managingPackage || busy;
+  }
+}
+
+function renderLibrary() {
+  const list = element("strategy-list");
+  const loaded = state.packages.filter((p) => p.loaded);
+  const available = state.packages.filter((p) => !p.loaded);
+  element("strategy-count").textContent =
+    loaded.length + " of " + state.packages.length + " imported";
+  element("empty-library").hidden = Boolean(state.packages.length);
+  element("strategy-import-form").hidden = !available.length;
+  element("strategy-package").replaceChildren(
+    ...available.map((p) => new Option(p.source, p.id)),
+  );
+  list.replaceChildren();
+  // A running Python process can serve newer static files before it is restarted.
+  if (state.packages.some((item) => item.uploaded && !item.revision)) {
+    const notice = make(
+      "p",
+      "This server needs an update for Replace and Delete. Stop active tests, restart the dashboard server, then refresh this page.",
+      "callout error",
+    );
+    notice.setAttribute("role", "alert");
+    list.append(notice);
+  }
+  for (const item of [...loaded, ...available]) {
+    const entry = make("section", null, "package");
+    const head = make("header");
+    const title = make("div", null, "package-title");
+    const status = item.error
+      ? "Validation failed"
+      : item.loaded
+        ? "Imported"
+        : item.validated
+          ? "Validated"
+          : "Available";
+    title.append(
+      make("h3", item.name),
+      make(
+        "span",
+        status,
+        "tag" + (item.error ? " down" : item.validated ? " up" : ""),
+      ),
+      make("code", item.uploaded ? "Uploaded · " + item.source : item.source),
+    );
+    const actions = make("div", null, "actions");
+    actions.append(
+      actionButton(item.validated ? "Revalidate" : "Validate", () =>
+        managePackage(item.id, "validate"),
+      ),
+      item.loaded
+        ? actionButton("Unload", () => managePackage(item.id, "unload"))
+        : actionButton("Import", () => managePackage(item.id, "import"), true),
+    );
+    head.append(title, actions);
+    entry.append(head);
+    if (item.uploaded && item.revision) {
+      entry.dataset.uploadVariants = item.loaded
+        ? Object.keys(item.variants).join(" ")
+        : "";
+      const replace = actionButton("Replace", () =>
+        openImport(item, "replace"),
+      );
+      const remove = actionButton("Delete", () => openImport(item, "delete"));
+      replace.classList.add("edit-upload");
+      remove.classList.add("edit-upload", "remove-upload");
+      actions.append(replace, remove);
+      entry.append(
+        make(
+          "p",
+          "Stop active tests to replace or delete this script.",
+          "upload-busy",
+        ),
+      );
+    }
+    if (item.error) entry.append(make("p", item.error, "down"));
+    for (const [key, label] of Object.entries(item.variants)) {
+      const row = make("div", null, "variant");
+      const name = make("div");
+      name.append(make("strong", label));
+      const parameters = Object.values(item.parameters);
+      if (parameters.length)
+        name.append(make("small", parameters.map((p) => p.label).join(" · ")));
+      row.append(name);
+      if (item.loaded) {
+        const links = make("div", null, "actions");
+        if (item.backtest)
+          links.append(
+            actionButton("Backtest", () => openVariant("research", key)),
+          );
+        const shadow = actionButton(
+          shadowActive(state.snapshot?.shadows?.[key]) ? "View run" : "Shadow",
+          () => openVariant("shadow", key),
+          true,
+        );
+        shadow.dataset.shadow = key;
+        links.append(shadow);
+        row.append(links);
+      } else {
+        row.append(
+          make(
+            "span",
+            item.backtest ? "Backtest · Shadow" : "Shadow only",
+            "tag",
+          ),
+        );
+      }
+      entry.append(row);
+    }
+    list.append(entry);
+  }
+  updateUploadActions();
+}
+
+let managingPackage = false;
+let uploadTarget = null;
+async function managePackage(id, action, file = null) {
+  if (managingPackage) return;
+  managingPackage = true;
+  const modal = element("strategy-imports");
+  const status = element(modal.open ? "import-status" : "strategy-validation");
+  const controls = document.querySelectorAll(
+    "#strategy-list button:enabled, #strategy-imports :is(button, input, select):enabled, #open-import, #first-upload",
+  );
+  for (const control of controls) control.disabled = true;
+  status.classList.remove("down");
+  status.textContent =
+    action === "delete"
+      ? "Deleting saved script…"
+      : action === "unload"
+        ? "Unloading…"
+        : "Checking interfaces, settings and paper journal…";
+  try {
+    const path =
+      action === "upload"
+        ? "/api/strategies/upload"
+        : "/api/strategies/" + encodeURIComponent(id) + "/" + action;
+    const headers = {};
+    let query = "";
+    if (file || action === "delete")
+      headers["X-Strategy-Upload-Code"] = element("upload-code").value.trim();
+    if (action === "replace" || action === "delete")
+      headers["If-Match"] = '"' + uploadTarget.revision + '"';
+    if (file) {
+      headers["Content-Type"] = "application/octet-stream";
+      const params = new URLSearchParams({ filename: file.name });
+      if (action === "upload" && element("confirm-replace").checked) {
+        const saved = state.packages.find((p) => p.source === file.name);
+        if (saved.revision) headers["If-Match"] = '"' + saved.revision + '"';
+        params.set("replace", "true");
+      }
+      query = "?" + params;
+    }
+    state.packages = await request(path + query, {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    if (action !== "validate") {
+      // Load or remove the package's optional script and server-rendered variant choices
+      const result = {
+        unload: "unloaded",
+        replace: "replaced",
+        delete: "deleted",
+      };
+      sessionStorage.setItem(
+        "strategy-message",
+        (uploadTarget?.source ?? id) +
+          " " +
+          (result[action] ?? "imported") +
+          ".",
+      );
+      location.reload();
+      return;
+    }
+    renderLibrary();
+    const item = state.packages.find((p) => p.id === id);
+    status.textContent =
+      item.name +
+      " passed validation. " +
+      (item.backtest ? "Backtest and shadow supported." : "Shadow only.");
+  } catch (error) {
+    status.classList.add("down");
+    status.textContent = error.message;
+    if (action === "validate" || action === "import") {
+      const item = state.packages.find((p) => p.id === id);
+      item.error = error.message;
+      renderLibrary();
+      element("strategy-package").value = id;
+    }
+  } finally {
+    for (const control of controls) control.disabled = false;
+    managingPackage = false;
+    updateUploadActions();
+  }
+}
+
+function openImport(item = null, action = "upload") {
+  uploadTarget = item;
+  const remove = action === "delete";
+  const replace = action === "replace";
+  const form = element("strategy-upload-form");
+  form.reset();
+  form.dataset.action = action;
+  element("import-title").textContent = remove
+    ? "Delete strategy?"
+    : replace
+      ? "Replace strategy"
+      : "Import strategy";
+  element("upload-target").hidden = !item;
+  element("upload-target").textContent = remove
+    ? `Permanently delete ${item.source} from the dashboard? Saved runs and market data will be kept.`
+    : replace
+      ? `The new script will be saved as ${item.source}. If validation fails, the current script stays in place.`
+      : "";
+  element("upload-warning").hidden = remove;
+  element("script-picker").hidden = remove;
+  element("strategy-file").disabled = remove;
+  element("cancel-upload").hidden = !item;
+  element("strategy-import-form").hidden =
+    Boolean(item) || !state.packages.some((p) => !p.loaded);
+  element("replace-upload").hidden = !replace;
+  element("confirm-replace").required = replace;
+  const submit = element("strategy-upload");
+  submit.classList.toggle("danger", remove);
+  submit.classList.toggle("primary", !remove);
+  submit.textContent = remove
+    ? "Delete permanently"
+    : replace
+      ? "Validate and replace"
+      : "Validate and import";
+  submit.disabled = false;
+  element("import-status").textContent = "";
+  element("strategy-imports").showModal();
+}
+for (const id of ["first-upload", "open-import"])
+  element(id).addEventListener("click", () => openImport());
+for (const id of ["cancel-upload", "close-import"])
+  element(id).addEventListener("click", () =>
+    element("strategy-imports").close(),
+  );
+element("strategy-imports").addEventListener("cancel", (event) => {
+  if (managingPackage) event.preventDefault();
+});
+element("strategy-imports").addEventListener("close", () => {
+  element("strategy-upload-form").reset();
+  uploadTarget = null;
+});
+element("strategy-file").addEventListener("change", (event) => {
+  const file = event.target.files[0];
+  const existing =
+    !uploadTarget && state.packages.find((p) => p.source === file?.name);
+  const replace = Boolean(
+    uploadTarget || (existing?.uploaded && !existing.loaded),
+  );
+  element("confirm-replace").checked = false;
+  element("confirm-replace").required = replace;
+  element("replace-upload").hidden = !replace;
+  let error = "";
+  if (file) {
+    if (
+      !/^[a-z][a-z0-9_-]{0,63}[.]py$/i.test(file.name) ||
+      !file.name.endsWith(".py")
+    )
+      error =
+        "Choose a .py file starting with a letter. Use up to 64 letters, digits, underscores or hyphens before the extension.";
+    else if (!file.size || file.size > 1024 * 1024)
+      error = "Choose a nonempty script up to 1 MiB.";
+    else if (existing && !existing.uploaded)
+      error = "That file belongs to a repository. Choose a different name.";
+    else if (existing?.loaded)
+      error = "Choose Replace on this strategy in the library.";
+  }
+  element("strategy-upload").disabled = Boolean(error);
+  element("import-status").classList.toggle("down", Boolean(error));
+  element("import-status").textContent = error;
+});
+element("strategy-upload-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const file = element("strategy-file").files[0];
+  const action = event.currentTarget.dataset.action;
+  if (action === "delete" || file)
+    managePackage(uploadTarget?.id ?? file.name, action, file);
+});
+element("strategy-import-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  managePackage(element("strategy-package").value, "import");
+});
+
+async function listStrategyPackages() {
+  const status = element("strategy-validation");
+  try {
+    state.packages = await request("/api/strategies");
+    catalogReady = true;
+    renderLibrary();
+    status.textContent = sessionStorage.getItem("strategy-message") || "";
+    sessionStorage.removeItem("strategy-message");
+    for (const id of ["research-strategy", "shadow-strategy"])
+      element(id).dispatchEvent(new Event("change"));
+  } catch (error) {
+    status.classList.add("down");
+    status.textContent = error.message;
+  }
+}
+navigate();
+listStrategyPackages();

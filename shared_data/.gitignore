@@ -1,0 +1,6 @@
+# Local public market archive
+/market/
+
+# Incomplete market downloads
+*.tmp
+*.part

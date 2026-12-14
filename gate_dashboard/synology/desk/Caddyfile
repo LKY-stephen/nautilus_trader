@@ -1,0 +1,41 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+}
+
+(dashboard) {
+    reverse_proxy 127.0.0.1:8765 {
+        header_up Host 127.0.0.1:8765
+        header_up Origin http://127.0.0.1:8765
+        header_up X-Forwarded-Proto http
+        header_up X-Forwarded-Host 127.0.0.1:8765
+        header_up -Tailscale-User-Login
+    }
+}
+
+http://:8787 {
+    bind 127.0.0.1
+    @owner {
+        host {$DESK_HOST}
+        header Tailscale-User-Login {$OWNER_LOGIN}
+        header X-Forwarded-Proto https
+    }
+    handle @owner {
+        @read method GET HEAD
+        @write {
+            method POST
+            header Origin https://{$DESK_HOST}
+        }
+        handle @read {
+            import dashboard
+        }
+        handle @write {
+            import dashboard
+        }
+        respond 403
+    }
+    handle {
+        respond 403
+    }
+}

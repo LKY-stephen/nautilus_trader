@@ -48,6 +48,7 @@ class ShadowStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        self._settings: dict[str, tuple[str, dict[str, str]]] = {}
         with closing(self.connect()) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
@@ -56,13 +57,18 @@ class ShadowStore:
                 );
                 CREATE TABLE IF NOT EXISTS shadow_events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, at INTEGER NOT NULL,
-                    kind TEXT NOT NULL, payload TEXT NOT NULL
+                    kind TEXT NOT NULL, payload TEXT NOT NULL, equity TEXT
                 );
                 CREATE INDEX IF NOT EXISTS shadow_run_seq ON shadow_events(run_id, seq);
                 CREATE TABLE IF NOT EXISTS backtest_results (
                     id TEXT PRIMARY KEY, created INTEGER NOT NULL, summary TEXT NOT NULL, result TEXT NOT NULL
                 );
             """)
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(shadow_events)")
+            }
+            if "equity" not in columns:
+                conn.execute("ALTER TABLE shadow_events ADD COLUMN equity TEXT")
             previous = conn.execute(
                 "SELECT id,snapshot FROM shadow_runs WHERE state NOT IN ('stopped','failed','interrupted')"
             ).fetchall()
@@ -89,7 +95,19 @@ class ShadowStore:
     def connect(self):
         return sqlite3.connect(self.path, timeout=1)
 
+    def record_settings(self, snapshot: dict, options: dict[str, str]) -> None:
+        """Keep the effective settings with every subsequent snapshot of this run."""
+        self._settings[snapshot["strategy"]] = snapshot["id"], options.copy()
+        self.append(snapshot, "configuration", {"options": options})
+
+    def configured_snapshot(self, snapshot: dict) -> dict:
+        settings = self._settings.get(snapshot.get("strategy"))
+        if settings and settings[0] == snapshot["id"]:
+            return {**snapshot, "options": settings[1]}
+        return snapshot
+
     def append(self, snapshot: dict, kind: str, payload: dict) -> None:
+        snapshot = self.configured_snapshot(snapshot)
         with closing(self.connect()) as conn, conn:
             conn.execute(
                 """
@@ -104,28 +122,46 @@ class ShadowStore:
                 ),
             )
             conn.execute(
-                "INSERT INTO shadow_events(run_id,at,kind,payload) VALUES (?,?,?,?)",
-                (snapshot["id"], current_ms(), kind, dumps(payload)),
+                "INSERT INTO shadow_events(run_id,at,kind,payload,equity) VALUES (?,?,?,?,?)",
+                (
+                    snapshot["id"],
+                    current_ms(),
+                    kind,
+                    dumps(payload),
+                    str(snapshot["equity"])
+                    if snapshot.get("equity") is not None
+                    else None,
+                ),
             )
 
-    def runs(self) -> list[dict]:
+    def runs(self, strategy: str | None = None) -> list[dict]:
         with closing(self.connect()) as conn:
             return [
                 json.loads(row[0])
                 for row in conn.execute(
-                    "SELECT snapshot FROM shadow_runs ORDER BY started DESC LIMIT 30"
+                    "SELECT snapshot FROM shadow_runs "
+                    "WHERE ? IS NULL OR json_extract(snapshot,'$.strategy')=? "
+                    "ORDER BY started DESC LIMIT 30",
+                    (strategy, strategy),
                 )
             ]
 
     def events(self, run_id: str, after: int = 0) -> list[dict]:
         with closing(self.connect()) as conn:
             rows = conn.execute(
-                "SELECT seq,at,kind,payload FROM shadow_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT 500",
+                "SELECT seq,at,kind,payload,equity FROM shadow_events "
+                "WHERE run_id=? AND seq>? ORDER BY seq LIMIT 500",
                 (run_id, after),
             )
             return [
-                {"seq": seq, "at": at, "kind": kind, "payload": json.loads(value)}
-                for seq, at, kind, value in rows
+                {
+                    "seq": seq,
+                    "at": at,
+                    "kind": kind,
+                    "payload": json.loads(value),
+                    "equity": equity,
+                }
+                for seq, at, kind, value, equity in rows
             ]
 
     def record_backtest(self, result: dict) -> dict:
@@ -133,8 +169,18 @@ class ShadowStore:
         result = {**result, "id": run_id}
         summary = {
             field: result.get(field)
-            for field in ("id", "strategy", "symbol", "start", "end", "net")
+            for field in (
+                "id",
+                "strategy",
+                "symbol",
+                "scenario",
+                "start",
+                "end",
+                "net",
+                "options",
+            )
         }
+        summary["created"] = created
         with closing(self.connect()) as conn, conn:
             conn.execute(
                 "INSERT INTO backtest_results VALUES (?,?,?,?)",
@@ -142,12 +188,15 @@ class ShadowStore:
             )
         return result
 
-    def backtests(self) -> list[dict]:
+    def backtests(self, strategy: str | None = None) -> list[dict]:
         with closing(self.connect()) as conn:
             return [
                 json.loads(row[0])
                 for row in conn.execute(
-                    "SELECT summary FROM backtest_results ORDER BY created DESC LIMIT 30"
+                    "SELECT summary FROM backtest_results "
+                    "WHERE ? IS NULL OR json_extract(summary,'$.strategy')=? "
+                    "ORDER BY created DESC LIMIT 30",
+                    (strategy, strategy),
                 )
             ]
 

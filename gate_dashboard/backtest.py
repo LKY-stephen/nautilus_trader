@@ -168,8 +168,24 @@ def simulate(
     pending = 0
     position = None
     pending_exit = None
+    depleted_at = None
 
     for index, bar in enumerate(candles):
+        if recent and bar.t != recent[-1].t + STEP:
+            # A missing candle invalidates both signals. Exit at the next observed open.
+            if position is not None:
+                for t in range(recent[-1].t + STEP, bar.t, STEP):
+                    if t in funding:
+                        rate, mark = funding[t]
+                        position["funding"] -= (
+                            position["side"] * position["qty"] * mark * rate
+                        )
+                pending_exit = "Data gap"
+            recent.clear()
+            pending = 0
+            previous = trend = None
+            scalp_rsi = WilderRsi()
+            hourly_rsi = WilderRsi()
         if position is not None and bar.t in funding:
             rate, mark = funding[bar.t]
             position["funding"] -= position["side"] * position["qty"] * mark * rate
@@ -220,6 +236,8 @@ def simulate(
                 commission = (exit_price + entry) * qty * fee
                 net = gross - commission + position["funding"]
                 balance += net
+                if balance <= 0:
+                    depleted_at = close_time
                 trades.append(
                     {
                         "side": "Long" if side == 1 else "Short",
@@ -255,6 +273,7 @@ def simulate(
             and previous is not None
             and trend is not None
             and bar.t + STEP >= start
+            and depleted_at is None
         ):
             signal = 0
             if trend >= 55 and previous <= 45 < current:
@@ -289,6 +308,7 @@ def simulate(
                 )
     return {
         "symbol": symbol,
+        **({"depleted_at": depleted_at} if depleted_at is not None else {}),
         "start": start,
         "end": candles[-1].t + STEP,
         "trend_rsi": str(trend),

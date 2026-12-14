@@ -55,7 +55,7 @@ use nautilus_network::{
     mode::ConnectionMode,
     websocket::{
         AuthTracker, SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
-        channel_message_handler,
+        channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -131,14 +131,15 @@ pub(super) enum AssetContextDataType {
 /// Hyperliquid WebSocket client.
 ///
 /// Orchestrates WebSocket connection and subscriptions using a command-based architecture,
-/// where the inner FeedHandler owns the WebSocketClient and handles all I/O.
+/// where the inner `FeedHandler` owns the `WebSocketClient` and handles all I/O.
 #[derive(Debug)]
 pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
+    connection_epoch: Arc<ArcSwap<AtomicU64>>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
-    out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<NautilusWsMessage>>,
+    out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(NautilusWsMessage, Option<u64>)>>,
     auth_tracker: AuthTracker,
     subscriptions: SubscriptionState,
     book_feed: HyperliquidBookFeed,
@@ -172,6 +173,7 @@ impl Clone for HyperliquidWebSocketClient {
         Self {
             url: self.url.clone(),
             connection_mode: Arc::clone(&self.connection_mode),
+            connection_epoch: Arc::clone(&self.connection_epoch),
             signal: Arc::clone(&self.signal),
             cmd_tx: Arc::clone(&self.cmd_tx),
             out_rx: None,
@@ -249,6 +251,7 @@ impl HyperliquidWebSocketClient {
         Self {
             url: url.into(),
             connection_mode,
+            connection_epoch: Arc::new(ArcSwap::from_pointee(AtomicU64::new(0))),
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
@@ -328,7 +331,7 @@ impl HyperliquidWebSocketClient {
         // entries must not gate the venue subscribe for re-subscriptions
         self.book_streams.clear();
 
-        let (message_handler, raw_rx) = channel_message_handler();
+        let (message_handler, raw_rx) = channel_epoch_message_handler();
         let headers = create_standard_nautilus_headers();
 
         let cfg = WebSocketConfig {
@@ -354,9 +357,9 @@ impl HyperliquidWebSocketClient {
             max_frame_size_bytes: None,
         };
         let connection_rate_keys: Arc<[Ustr]> = Arc::from([self.rate_limits.connection_key()]);
-        let client_result = WebSocketClient::builder()
+        let client_result = WebSocketClient::epoch_builder()
             .config(cfg)
-            .message_handler(message_handler)
+            .epoch_handler(message_handler)
             .rate_limiter(Arc::clone(&self.rate_limits.messages))
             .connection_rate_limiter(Arc::clone(&self.rate_limits.connections))
             .connection_rate_keys(connection_rate_keys)
@@ -383,10 +386,11 @@ impl HyperliquidWebSocketClient {
 
         // Create channels for handler communication
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
-        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<NautilusWsMessage>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
 
         self.out_rx = Some(out_rx);
         let connection_mode = client.connection_mode_atomic();
+        let connection_epoch = client.connection_epoch_atomic();
         let (initialized_tx, initialized_rx) = tokio::sync::oneshot::channel();
 
         if let Err(e) = cmd_tx.send(HandlerCommand::SetClient {
@@ -561,6 +565,7 @@ impl HyperliquidWebSocketClient {
         self.wait_for_initialization(initialized_rx, connection_mode)
             .await?;
 
+        self.connection_epoch.store(connection_epoch);
         log::debug!("Hyperliquid WebSocket connected: {}", self.url.origin());
 
         Ok(())
@@ -1400,6 +1405,12 @@ impl HyperliquidWebSocketClient {
         mode.load(Ordering::Relaxed) == ConnectionMode::Active as u8
     }
 
+    pub(crate) fn active_connection_epoch(&self) -> Option<u64> {
+        let mode = self.connection_mode.load();
+        (mode.load(Ordering::Acquire) == ConnectionMode::Active as u8)
+            .then(|| self.connection_epoch.load().load(Ordering::Acquire))
+    }
+
     /// Returns the URL of this WebSocket client.
     pub fn url(&self) -> &str {
         self.url.expose()
@@ -1408,9 +1419,9 @@ impl HyperliquidWebSocketClient {
     /// Caches multiple instruments.
     ///
     /// Clears the existing cache first, then adds all provided instruments.
-    /// Instruments are keyed by their raw_symbol which is unique per instrument:
+    /// Instruments are keyed by their `raw_symbol` which is unique per instrument:
     /// - Perps use base currency (e.g., "BTC")
-    /// - Spot uses @{pair_index} format (e.g., "@107") or slash format for PURR
+    /// - Spot uses @{`pair_index`} format (e.g., "@107") or slash format for PURR
     pub fn cache_instruments(&mut self, instruments: Vec<InstrumentAny>) {
         let mut map = AHashMap::new();
 
@@ -1426,7 +1437,7 @@ impl HyperliquidWebSocketClient {
 
     /// Caches a single instrument.
     ///
-    /// Any existing instrument with the same raw_symbol will be replaced.
+    /// Any existing instrument with the same `raw_symbol` will be replaced.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
         self.merge_instruments(&[instrument]);
     }
@@ -1467,10 +1478,10 @@ impl HyperliquidWebSocketClient {
         }
     }
 
-    /// Caches a venue CLOID to client_order_id mapping for order/fill resolution.
+    /// Caches a venue CLOID to `client_order_id` mapping for order/fill resolution.
     ///
     /// This mapping allows WebSocket order status and fill reports to be resolved back to
-    /// the original client_order_id.
+    /// the original `client_order_id`.
     ///
     /// This writes directly to a shared cache that the handler reads from, avoiding any
     /// race conditions between caching and WebSocket message processing.
@@ -1508,7 +1519,7 @@ impl HyperliquidWebSocketClient {
         self.cloid_cache.lock().len()
     }
 
-    /// Looks up a client_order_id by its venue CLOID.
+    /// Looks up a `client_order_id` by its venue CLOID.
     ///
     /// Returns `Some(ClientOrderId)` if the mapping exists, `None` otherwise.
     #[must_use]
@@ -1527,7 +1538,7 @@ impl HyperliquidWebSocketClient {
             .cloned()
     }
 
-    /// Gets an instrument from the cache by raw_symbol (coin).
+    /// Gets an instrument from the cache by `raw_symbol` (coin).
     pub fn get_instrument_by_symbol(&self, symbol: &Ustr) -> Option<InstrumentAny> {
         self.instruments.get_cloned(symbol)
     }
@@ -2496,6 +2507,25 @@ impl HyperliquidWebSocketClient {
         }
     }
 
+    pub(crate) fn exclude_all_dex_asset_ctxs_instruments(&self, excluded: &AHashSet<InstrumentId>) {
+        let cached = self.all_dex_asset_ctxs_instrument_ids.load();
+        let mut updates = AHashMap::new();
+
+        for (dex, ids) in cached.iter() {
+            if ids.iter().flatten().any(|id| excluded.contains(id)) {
+                let ids = ids
+                    .iter()
+                    .map(|id| id.filter(|id| !excluded.contains(id)))
+                    .collect();
+                updates.insert(*dex, ids);
+            }
+        }
+
+        if !updates.is_empty() {
+            self.cache_all_dex_asset_ctxs_instrument_ids(updates);
+        }
+    }
+
     async fn subscribe_asset_context_data(
         &self,
         instrument_id: InstrumentId,
@@ -2655,11 +2685,19 @@ impl HyperliquidWebSocketClient {
     ///
     /// Returns `None` if the handler has disconnected or the receiver was already taken.
     pub async fn next_event(&mut self) -> Option<NautilusWsMessage> {
-        if let Some(ref mut rx) = self.out_rx {
-            rx.recv().await
-        } else {
-            None
-        }
+        self.next_event_with_reconnect_epoch()
+            .await
+            .map(|(message, _)| message)
+    }
+
+    pub(crate) async fn next_event_with_reconnect_epoch(
+        &mut self,
+    ) -> Option<(NautilusWsMessage, Option<u64>)> {
+        self.out_rx.as_mut()?.recv().await
+    }
+
+    pub(crate) fn queued_events(&self) -> usize {
+        self.out_rx.as_ref().map_or(0, |receiver| receiver.len())
     }
 
     fn release_limit_reservations(&self) {

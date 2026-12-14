@@ -36,14 +36,14 @@ use nautilus_model::{
     instruments::BinaryOption,
     orders::{LimitOrder, Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, Currency, Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::{
     KalshiExecutionSnapshot,
-    account::{AccountLedger, ReservationId},
+    account::AccountLedger,
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -52,7 +52,7 @@ use super::{
 use crate::{
     common::{enums::OrderType as VenueOrderType, parse::parse_instrument_id},
     http::models::{
-        BookSide, Field, FixedPoint, MarketPosition, Order as VenueOrder,
+        BookSide, Field, Fill, FixedPoint, MarketPosition, Order as VenueOrder,
         OrderStatus as VenueStatus, OutcomeSide,
     },
     websocket::messages::KalshiWsMessage,
@@ -67,8 +67,10 @@ pub struct PrivateState {
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
     pub(super) start: UnixNanos,
+    pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
     pub(super) batches: HashSet<UUID4>,
+    pub(super) batches_blocking_admission: HashSet<ClientOrderId>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
@@ -81,6 +83,9 @@ pub struct PrivateState {
     covered_fills: HashMap<InstrumentId, UnixNanos>,
     notices_orders: HashMap<VenueOrderId, OrderNotice>,
     pub(super) notices_positions: HashMap<InstrumentId, PositionNotice>,
+    notices_sequence: u64,
+    notices_start: Option<UnixNanos>,
+    pub(super) reports_admitted: bool,
 }
 
 #[allow(
@@ -102,8 +107,10 @@ impl PrivateState {
             session: UUID4::new().to_string(),
             epoch: None,
             start: get_atomic_clock_realtime().get_time_ns(),
+            startup_cash: None,
             submissions: HashSet::new(),
             batches: HashSet::new(),
+            batches_blocking_admission: HashSet::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
@@ -116,6 +123,9 @@ impl PrivateState {
             covered_fills: HashMap::new(),
             notices_orders: HashMap::new(),
             notices_positions: HashMap::new(),
+            notices_sequence: 0,
+            notices_start: None,
+            reports_admitted: false,
         }
     }
 
@@ -416,7 +426,7 @@ impl PrivateState {
         ));
         order.apply(event.clone())?;
 
-        let prior = self.orders.insert(
+        self.orders.insert(
             id,
             PrivateOrder {
                 source_ts: order.ts_last(),
@@ -424,11 +434,6 @@ impl PrivateState {
                 accounted: HashSet::new(),
             },
         );
-
-        // A restored initialized order can own a hold in the in-flight recovery
-        if prior.is_some() {
-            self.ledger.invalidate();
-        }
 
         emitter.try_send_order_event(event)
     }
@@ -439,7 +444,6 @@ impl PrivateState {
         venue_id: VenueOrderId,
         ts_event: UnixNanos,
         filled: Decimal,
-        unchanged_quantity: bool,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -464,6 +468,7 @@ impl PrivateState {
         let already_resolved = order.venue_order_id().is_some() || order.is_closed();
         let uncovered_fill = filled > order.filled_qty().as_decimal();
         let started = order.ts_init();
+        let instrument_id = order.instrument_id();
 
         if !already_resolved {
             let now = get_atomic_clock_realtime().get_time_ns();
@@ -487,16 +492,13 @@ impl PrivateState {
         }
 
         if uncovered_fill {
+            let sequence = self.next_notice();
             let notice = self.notices_orders.entry(venue_id).or_default();
             notice.filled = notice.filled.max(filled);
-            self.start = self.start.min(started);
+            notice.instrument = Some(instrument_id);
+            notice.sequence = sequence;
+            self.rewind_recovery(started);
             self.invalidate();
-        } else if already_resolved {
-            return Ok(());
-        } else if unchanged_quantity {
-            self.ledger.advance_revision();
-        } else {
-            self.ledger.invalidate();
         }
 
         Ok(())
@@ -544,7 +546,6 @@ impl PrivateState {
         }
 
         self.mutations.remove(&id);
-        self.ledger.invalidate();
         Ok(())
     }
 
@@ -591,15 +592,23 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
         ts_event: UnixNanos,
     ) -> anyhow::Result<()> {
+        // Recovery reports the holds once it reads the cash total
+        if self.ledger.total_is_unknown() {
+            return Ok(());
+        }
+
         let balance = self.ledger.balance()?;
 
-        let info = Params::new(
-            [(
-                "kalshi_session".into(),
-                serde_json::Value::String(self.session.clone()),
-            )]
-            .into(),
-        );
+        // Only a recovered session marks the account state that readiness and final closes observe
+        let info = self.epoch.map(|_| {
+            Params::new(
+                [(
+                    "kalshi_session".into(),
+                    serde_json::Value::String(self.session.clone()),
+                )]
+                .into(),
+            )
+        });
 
         let account = AccountState::new(
             emitter.account_id(),
@@ -612,16 +621,11 @@ impl PrivateState {
             get_atomic_clock_realtime().get_time_ns(),
             Some(Currency::USD()),
         )
-        .with_info(Some(info));
+        .with_info(info);
         emitter.try_send_account_state(account)
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.ledger.invalidate();
-        self.invalidate_readiness();
-    }
-
-    fn invalidate_readiness(&mut self) {
         self.session = UUID4::new().to_string();
         self.epoch = None;
         self.barrier
@@ -635,7 +639,7 @@ impl PrivateState {
         message: &KalshiWsMessage,
         require_order_terms: bool,
     ) -> anyhow::Result<()> {
-        self.invalidate_readiness();
+        self.invalidate();
 
         match message {
             KalshiWsMessage::Fill(data) => self.notice_fill(&data.msg),
@@ -679,14 +683,65 @@ impl PrivateState {
             })
             .unwrap_or_default();
 
+        let order = value
+            .get("order_id")
+            .and_then(serde_json::Value::as_str)
+            .map(VenueOrderId::new_checked)
+            .transpose();
+
+        let sequence = self.next_notice();
+
+        let prior = self.notices_fills.get(&id);
+        let instrument = instrument_id
+            .as_ref()
+            .ok()
+            .copied()
+            .or_else(|| prior.and_then(|notice| notice.instrument));
+        let venue_order = order
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .or_else(|| prior.and_then(|notice| notice.order));
+        let disputed_order = prior
+            .filter(|notice| notice.instrument == instrument && notice.order == venue_order)
+            .and_then(|notice| notice.disputed_order);
         let notice = FillNotice {
-            instrument: instrument_id.as_ref().ok().copied(),
+            instrument,
+            order: venue_order,
+            disputed_order,
             ts_event: start,
+            sequence,
         };
 
         self.notices_fills.insert(id, notice);
-        self.start = self.start.min(start);
+        self.rewind_recovery(start);
         instrument_id?;
+        order?;
+        Ok(())
+    }
+
+    pub(super) fn check_startup_cash(
+        &mut self,
+        balance_seconds: u64,
+        fills: &[Fill],
+    ) -> anyhow::Result<()> {
+        let Some(cash) = &mut self.startup_cash else {
+            return Ok(());
+        };
+
+        for fill in fills {
+            let ts = timestamp(&fill.created_time)?;
+            if ts >= cash.started_at {
+                cash.latest_fill_ts = cash.latest_fill_ts.max(ts);
+            }
+        }
+
+        if !cash.covers(balance_seconds) {
+            self.invalidate();
+            anyhow::bail!("Kalshi startup balance predates a recovered fill");
+        }
+
         Ok(())
     }
 
@@ -712,7 +767,15 @@ impl PrivateState {
             .transpose()?
             .map(UnixNanos::from);
 
+        let instrument_id = value
+            .get("ticker")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|ticker| parse_instrument_id(ticker).ok());
+
+        let sequence = self.next_notice();
         let notice = self.notices_orders.entry(id).or_default();
+        notice.instrument = notice.instrument.or(instrument_id);
+        notice.sequence = sequence;
         notice.updated = notice.updated.max(updated);
         let filled = value
             .get("fill_count_fp")
@@ -750,7 +813,7 @@ impl PrivateState {
             })
             .unwrap_or_default();
 
-        self.start = self.start.min(start);
+        self.rewind_recovery(start);
         terms
     }
 
@@ -761,11 +824,9 @@ impl PrivateState {
             .context("private position notification lacks market identity")?;
         let id = crate::common::parse::parse_instrument_id(ticker)?;
 
-        let notice = self.notices_positions.entry(id).or_insert(PositionNotice {
-            volume: Decimal::ZERO,
-            economics: None,
-        });
-
+        let sequence = self.next_notice();
+        let notice = self.notices_positions.entry(id).or_default();
+        notice.sequence = sequence;
         notice.economics = None;
         let volume: FixedPoint = serde_json::from_value(
             value
@@ -780,6 +841,20 @@ impl PrivateState {
         notice.volume = notice.volume.max(volume.0);
         notice.economics = Some(serde_json::from_value(value.clone())?);
         Ok(())
+    }
+
+    fn next_notice(&mut self) -> u64 {
+        self.notices_sequence += 1;
+        self.notices_sequence
+    }
+
+    // Advancing the window keeps the history of notices received after the pass's cutoff
+    fn rewind_recovery(&mut self, start: UnixNanos) {
+        self.start = self.start.min(start);
+        self.notices_start = Some(
+            self.notices_start
+                .map_or(start, |notices| notices.min(start)),
+        );
     }
 
     pub(super) fn recovery_targets(&self) -> Vec<InstrumentId> {
@@ -808,21 +883,42 @@ impl PrivateState {
                 .is_some_and(|context| context.order.strategy_id().is_external())
     }
 
+    // REST reads that follow the cutoff must cover every notice up to it
+    pub(super) fn begin_recovery(&mut self) -> u64 {
+        self.notices_start = None;
+        self.reports_admitted = false;
+        self.notices_sequence
+    }
+
     pub(super) fn check_notices(
         &mut self,
         snapshot: &KalshiExecutionSnapshot,
         plans: &[OrderPlan],
         concurrent: &RecoveryNotices,
+        cutoff: u64,
     ) -> anyhow::Result<()> {
         // A confirmed order version can be superseded while fill coverage catches up
-        let order_coverage = self.check_order_notices(&snapshot.orders);
+        let order_coverage = self.check_order_notices(&snapshot.orders, cutoff);
         let fills: HashMap<_, _> = snapshot
             .fills
             .iter()
             .map(|fill| (fill.fill_id.as_str(), fill))
             .collect();
 
-        for (id, notice) in &mut self.notices_fills {
+        for (id, notice) in self
+            .notices_fills
+            .iter_mut()
+            .filter(|(_, notice)| notice.sequence <= cutoff)
+        {
+            if notice
+                .order
+                .and_then(|order| self.bindings.get(&order))
+                .and_then(|id| self.orders.get(id))
+                .is_some_and(|order| notice.is_accounted(id, order))
+            {
+                continue;
+            }
+
             let fill = fills
                 .get(id.as_str())
                 .context("REST recovery does not yet cover received fill identities")?;
@@ -835,18 +931,59 @@ impl PrivateState {
                 );
             }
 
+            // Coverage is per notice. A fill row for another venue order stays in the snapshot.
+            if let Some(expected) = notice.order {
+                anyhow::ensure!(
+                    fill.order_id.as_str() == expected.as_str(),
+                    "REST recovery does not yet cover received fill identities"
+                );
+            }
+
             notice.ts_event = timestamp(&fill.created_time)?;
         }
 
         order_coverage?;
-        self.check_position_notices(snapshot, plans, &concurrent.positions)?;
-        self.record_execution(plans);
+        self.check_position_notices(snapshot, plans, &concurrent.positions, cutoff)
+    }
+
+    pub(super) fn check_recovery_notices(
+        &mut self,
+        snapshot: &KalshiExecutionSnapshot,
+        plans: &[OrderPlan],
+        concurrent: &RecoveryNotices,
+        cutoff: u64,
+    ) -> anyhow::Result<()> {
+        self.check_notices(snapshot, plans, concurrent, cutoff)?;
+
+        for (trade_id, notice) in &self.notices_fills {
+            let Some(venue_id) = notice.order.filter(|_| notice.sequence <= cutoff) else {
+                continue;
+            };
+
+            let accounted = self
+                .bindings
+                .get(&venue_id)
+                .and_then(|id| self.orders.get(id))
+                .is_some_and(|order| notice.is_accounted(trade_id, order));
+            anyhow::ensure!(
+                accounted
+                    || plans.iter().any(|plan| {
+                        plan.venue_id == venue_id
+                            && plan
+                                .fresh
+                                .iter()
+                                .any(|(_, fill)| fill.trade_id == *trade_id)
+                    }),
+                "REST recovery does not yet cover received fill identities"
+            );
+        }
         Ok(())
     }
 
     pub(super) fn check_order_notices<'a>(
         &mut self,
         orders: impl IntoIterator<Item = &'a VenueOrder>,
+        cutoff: u64,
     ) -> anyhow::Result<()> {
         let orders: HashMap<_, _> = orders
             .into_iter()
@@ -855,7 +992,11 @@ impl PrivateState {
 
         let mut coverage = Ok(());
 
-        for (id, notice) in &mut self.notices_orders {
+        for (id, notice) in self
+            .notices_orders
+            .iter_mut()
+            .filter(|(_, notice)| notice.sequence <= cutoff)
+        {
             let result = orders
                 .get(id.as_str())
                 .context("REST recovery lacks a notified order")
@@ -871,6 +1012,7 @@ impl PrivateState {
         snapshot: &KalshiExecutionSnapshot,
         plans: &[OrderPlan],
         concurrent: &HashSet<InstrumentId>,
+        cutoff: u64,
     ) -> anyhow::Result<()> {
         if self.notices_positions.is_empty() {
             return Ok(());
@@ -887,7 +1029,11 @@ impl PrivateState {
             )
             .collect();
 
-        for (id, notice) in &self.notices_positions {
+        for (id, notice) in self
+            .notices_positions
+            .iter()
+            .filter(|(_, notice)| notice.sequence <= cutoff)
+        {
             let economics = notice
                 .economics
                 .as_ref()
@@ -911,13 +1057,14 @@ impl PrivateState {
                 "REST position does not yet cover notified economics"
             );
 
+            let fills_notified = self
+                .notices_fills
+                .values()
+                .any(|notice| notice.sequence <= cutoff && notice.instrument == Some(*id));
+
             // Only retained coverage is bounded by newer execution evidence
-            if !concurrent.contains(id) && self.has_fill_notice(*id) {
-                if self
-                    .notices_fills
-                    .values()
-                    .any(|notice| notice.instrument == Some(*id))
-                {
+            if !concurrent.contains(id) && (fills_notified || self.covered_fills.contains_key(id)) {
+                if fills_notified {
                     continue;
                 }
 
@@ -977,7 +1124,7 @@ impl PrivateState {
         Ok(())
     }
 
-    fn record_execution(&mut self, plans: &[OrderPlan]) {
+    pub(super) fn record_execution(&mut self, plans: &[OrderPlan]) {
         for plan in plans {
             let instrument = plan.result.instrument_id();
             for notice in self.notices_fills.values_mut() {
@@ -1000,11 +1147,53 @@ impl PrivateState {
                 .any(|notice| notice.instrument == Some(instrument_id))
     }
 
-    pub(super) fn clear_notices(&mut self) {
-        for notice in self.notices_fills.values() {
-            if let Some(instrument) = notice.instrument
-                && !self.notices_positions.contains_key(&instrument)
-            {
+    pub(super) fn observe_recovery_fill(&mut self, fill: &Fill) -> Option<VenueOrderId> {
+        let id = TradeId::new_checked(&fill.fill_id).ok()?;
+        let notice = self.notices_fills.get_mut(&id)?;
+        let expected = notice.order?;
+        let same_market = notice
+            .instrument
+            .is_some_and(|id| id.symbol.as_str() == fill.ticker)
+            && fill.market_ticker == fill.ticker;
+
+        if same_market
+            && expected.as_str() != fill.order_id
+            && let Ok(actual) = VenueOrderId::new_checked(&fill.order_id)
+        {
+            notice.disputed_order.get_or_insert(actual);
+        }
+
+        same_market.then_some(expected)
+    }
+
+    pub(super) fn has_disputed_fill(
+        &self,
+        instrument: InstrumentId,
+        venue_order: VenueOrderId,
+    ) -> bool {
+        self.notices_fills.values().any(|notice| {
+            notice.instrument == Some(instrument) && notice.disputed_order == Some(venue_order)
+        })
+    }
+
+    fn mismatched_fill_notice(&self, fill: &FillReport) -> bool {
+        self.notices_fills
+            .get(&fill.trade_id)
+            .is_some_and(|notice| {
+                notice.order.is_some_and(|expected| {
+                    expected != fill.venue_order_id
+                        || notice.instrument.is_some_and(|id| id != fill.instrument_id)
+                })
+            })
+    }
+
+    pub(super) fn clear_notices(&mut self, cutoff: u64) {
+        for notice in self
+            .notices_fills
+            .values()
+            .filter(|notice| notice.sequence <= cutoff)
+        {
+            if let Some(instrument) = notice.instrument {
                 self.covered_fills
                     .entry(instrument)
                     .and_modify(|timestamp| *timestamp = (*timestamp).max(notice.ts_event))
@@ -1012,13 +1201,34 @@ impl PrivateState {
             }
         }
 
-        for instrument in self.notices_positions.keys() {
+        // A position notice that stays past the cutoff still relies on these explicit fills
+        for (instrument, _) in self
+            .notices_positions
+            .iter()
+            .filter(|(_, notice)| notice.sequence <= cutoff)
+        {
             self.covered_fills.remove(instrument);
         }
 
-        self.notices_fills.clear();
-        self.notices_orders.clear();
-        self.notices_positions.clear();
+        self.notices_fills
+            .retain(|_, notice| notice.sequence > cutoff);
+        self.notices_orders
+            .retain(|_, notice| notice.sequence > cutoff);
+        self.notices_positions
+            .retain(|_, notice| notice.sequence > cutoff);
+    }
+
+    // A notice without market identity can describe execution on any market
+    pub(super) fn has_market_notice(&self, instrument_id: InstrumentId) -> bool {
+        self.notices_positions.contains_key(&instrument_id)
+            || self
+                .notices_fills
+                .values()
+                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
+            || self
+                .notices_orders
+                .values()
+                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
     }
 
     pub(super) fn advance_recovery(&mut self, start: UnixNanos) {
@@ -1029,6 +1239,10 @@ impl PrivateState {
                 !context.order.is_closed() && context.order.venue_order_id().is_none()
             })
             .fold(start, |start, context| start.min(context.order.ts_init()));
+
+        let start = self
+            .notices_start
+            .map_or(start, |notices| start.min(notices));
 
         self.start = self
             .barrier
@@ -1117,7 +1331,12 @@ impl PrivateState {
         let order = self
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
-        self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)
+        let plan = self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)?;
+        anyhow::ensure!(
+            plan.as_ref().is_none_or(|plan| !plan.incomplete_fills),
+            IncompleteFillCoverage
+        );
+        Ok(plan)
     }
 
     pub(super) fn plan_recovered_order(
@@ -1182,8 +1401,50 @@ impl PrivateState {
             return Ok(None);
         }
 
+        let held = source.status == VenueStatus::Canceled
+            && self.order_awaits_fills(venue_id, source, fills);
         self.check_settled_order(source, fills, &order, instrument.id)?;
+        let mut fresh_fills = Vec::new();
+        let mut filled = order.filled_qty().as_decimal();
 
+        for fill in fills {
+            if self.fill_accounted(id, fill.trade_id) {
+                continue;
+            }
+
+            anyhow::ensure!(
+                fill.instrument_id == instrument.id
+                    && fill.account_id == emitter.account_id()
+                    && fill.venue_order_id == venue_id
+                    && fill.order_side == context.identity.order_side
+                    && fill.commission.currency == Currency::USD()
+                    && fill.commission.as_decimal() >= Decimal::ZERO
+                    && fill.ts_event >= ts_accepted
+                    && fill.ts_event <= ts_last,
+                "private fill identity or fee mismatch"
+            );
+
+            if self.mismatched_fill_notice(fill) {
+                continue;
+            }
+
+            if !order.trade_ids().contains(&&fill.trade_id) {
+                filled = filled
+                    .checked_add(fill.last_qty.as_decimal())
+                    .context("private order fill count overflow")?;
+            }
+
+            fresh_fills.push(fill);
+        }
+
+        let incomplete_fills = filled < source.fill_count_fp.0;
+        anyhow::ensure!(
+            !incomplete_fills
+                || !order.strategy_id().is_external()
+                    && !fresh_fills.is_empty()
+                    && filled < order.quantity().as_decimal(),
+            IncompleteFillCoverage
+        );
         let original = order.clone();
         let mut before = Vec::new();
         let mut fresh = Vec::new();
@@ -1208,8 +1469,9 @@ impl PrivateState {
             before.push(event);
         }
 
-        if let Some((quantity, price)) =
-            self.recovery_terms(&order, source, instrument, ts_last, mapped)?
+        if !incomplete_fills
+            && let Some((quantity, price)) =
+                self.recovery_terms(&order, source, instrument, ts_last, mapped)?
         {
             let update = OrderUpdated::new(
                 order.trader_id(),
@@ -1237,23 +1499,7 @@ impl PrivateState {
         let before_status = order.status();
         let before_filled = order.filled_qty();
 
-        for fill in fills {
-            if self.fill_accounted(id, fill.trade_id) {
-                continue;
-            }
-
-            anyhow::ensure!(
-                fill.instrument_id == instrument.id
-                    && fill.account_id == emitter.account_id()
-                    && fill.venue_order_id == venue_id
-                    && fill.order_side == context.identity.order_side
-                    && fill.commission.currency == Currency::USD()
-                    && fill.commission.as_decimal() >= Decimal::ZERO
-                    && fill.ts_event >= ts_accepted
-                    && fill.ts_event <= ts_last,
-                "private fill identity or fee mismatch"
-            );
-
+        for fill in fresh_fills {
             if order.trade_ids().contains(&&fill.trade_id) {
                 fresh.push((None, fill.clone()));
                 continue;
@@ -1287,13 +1533,20 @@ impl PrivateState {
             fresh.push((Some(event), fill.clone()));
         }
 
+        let filled = order.filled_qty().as_decimal();
         anyhow::ensure!(
-            order.filled_qty().as_decimal() == source.fill_count_fp.0,
+            incomplete_fills || filled >= source.fill_count_fp.0,
+            IncompleteFillCoverage
+        );
+        anyhow::ensure!(
+            filled <= source.fill_count_fp.0,
             "private order fill coverage is incomplete"
         );
 
         if mapped
+            && !incomplete_fills
             && source.status == VenueStatus::Canceled
+            && !held
             && self.order_is_current(&order, source, ts_last)
         {
             let canceled = OrderCanceled::new(
@@ -1316,9 +1569,16 @@ impl PrivateState {
         }
 
         let external = if order.strategy_id().is_external() {
+            // A held cancellation reports the order as still resting
+            let open = (held && !order.is_closed()).then(|| VenueOrder {
+                status: VenueStatus::Resting,
+                remaining_count_fp: FixedPoint(order.leaves_qty().as_decimal()),
+                ..source.clone()
+            });
+
             Some(
                 reports::order(
-                    source,
+                    open.as_ref().unwrap_or(source),
                     instrument,
                     emitter.account_id(),
                     Some(&order),
@@ -1340,6 +1600,16 @@ impl PrivateState {
                 report
             });
 
+        let source_ts = if incomplete_fills {
+            fresh
+                .iter()
+                .map(|(_, fill)| fill.ts_event)
+                .max()
+                .unwrap_or(ts_accepted)
+        } else {
+            ts_last
+        };
+
         Ok(Some(OrderPlan {
             original,
             result: order,
@@ -1349,8 +1619,9 @@ impl PrivateState {
             after,
             external,
             external_before,
-            source_ts: ts_last,
+            source_ts,
             mapped,
+            incomplete_fills,
         }))
     }
 
@@ -1530,6 +1801,11 @@ impl PrivateState {
         fills: &[FillReport],
         omissions: Option<(&HashSet<VenueOrderId>, UnixNanos)>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !fills.iter().any(|fill| self.mismatched_fill_notice(fill)),
+            "REST fill report conflicts with a pending Kalshi fill notice"
+        );
+
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
 
@@ -1572,7 +1848,8 @@ impl PrivateState {
 
         if changed {
             self.session = UUID4::new().to_string();
-            self.ledger.invalidate();
+            self.epoch = None;
+            self.reports_admitted = true;
             barrier.invalidate(&self.session);
         }
 
@@ -1665,6 +1942,27 @@ impl PrivateState {
             && fills
                 .iter()
                 .all(|fill| self.fill_accounted(id, fill.trade_id))
+    }
+
+    // A canceled order stays open until REST shows the fills notified for it
+    fn order_awaits_fills(
+        &self,
+        venue_id: VenueOrderId,
+        source: &VenueOrder,
+        fills: &[FillReport],
+    ) -> bool {
+        let order = self
+            .bindings
+            .get(&venue_id)
+            .and_then(|id| self.orders.get(id));
+        self.notices_orders
+            .get(&venue_id)
+            .is_some_and(|notice| notice.filled > source.fill_count_fp.0)
+            || self.notices_fills.iter().any(|(id, notice)| {
+                notice.order == Some(venue_id)
+                    && !order.is_some_and(|order| notice.is_accounted(id, order))
+                    && fills.iter().all(|fill| fill.trade_id != *id)
+            })
     }
 
     fn order_is_current(&self, order: &OrderAny, source: &VenueOrder, ts_last: UnixNanos) -> bool {
@@ -1796,6 +2094,7 @@ impl PrivateState {
                         || context.order.instrument_id() != id
                         || plans.iter().any(|plan| {
                             plan.original.client_order_id() == context.order.client_order_id()
+                                && !plan.incomplete_fills
                                 && plan.result.is_closed()
                         })
                 }),
@@ -1815,54 +2114,16 @@ impl PrivateState {
         plans: &[OrderPlan],
         positions: &HashMap<InstrumentId, Decimal>,
         settlements: &[Settlement],
-        total: Decimal,
-        cash_changed: bool,
-        holds: &mut HashMap<ReservationId, Decimal>,
-    ) -> anyhow::Result<(AccountBalance, HashMap<InstrumentId, Decimal>)> {
-        let mut ledger = self.ledger.clone();
+    ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut positions = positions.clone();
         let mut timestamps = self.positions_ts.clone();
 
-        let mut retained: HashMap<_, _> = plans
-            .iter()
-            .filter(|plan| !plan.mapped)
-            .filter_map(|plan| {
-                let id = plan.original.client_order_id();
-                self.ledger.reservation(id).map(|hold| (id, hold))
-            })
-            .collect();
-
-        for (id, pending) in &self.mutations {
-            let covered = plans.iter().any(|plan| {
-                plan.mapped
-                    && plan.result.client_order_id() == *id
-                    && pending.covered(&plan.result, plan.source_ts)
-            });
-
-            if pending.dispatched
-                && pending.terms.is_some()
-                && !covered
-                && let Some(hold) = self.ledger.reservation(*id)
-            {
-                retained.insert(*id, hold);
-            }
-        }
-
-        for (index, _, fill) in ordered_fills(plans) {
-            let change = apply_fill(&mut ledger, &mut positions, fill.instrument_id, &fill)?;
-            if let Some(hold) = retained.get_mut(&plans[index].original.client_order_id()) {
-                *hold = (*hold + change.min(Decimal::ZERO)).max(Decimal::ZERO);
-            }
-
+        for (_, _, fill) in ordered_fills(plans) {
+            apply_fill(&mut positions, fill.instrument_id, &fill)?;
             timestamps
                 .entry(fill.instrument_id)
                 .and_modify(|ts| *ts = (*ts).max(fill.ts_event))
                 .or_insert(fill.ts_event);
-        }
-
-        for (id, retained) in retained {
-            let hold = holds.entry(ReservationId::Client(id)).or_default();
-            *hold = (*hold).max(retained);
         }
 
         for Settlement {
@@ -1876,20 +2137,20 @@ impl PrivateState {
                 timestamps.get(id).is_none_or(|last| *last <= *timestamp),
                 "settlement precedes collected execution evidence"
             );
-            apply_settlement(&mut ledger, &mut positions, *id, *value)?;
+            apply_settlement(&mut positions, *id, *value)?;
         }
 
-        anyhow::ensure!(
-            !cash_changed || ledger.cash_change_matches(total),
-            "Kalshi account changed during recovery without matching execution evidence"
-        );
-
-        let ticket = ledger.begin_refresh();
-        let balance = ledger.apply_refresh(ticket, total, holds.clone())?;
-        Ok((balance, positions))
+        Ok(positions)
     }
 
-    /// Emits planned order events and applies their fills to private cash and position state.
+    // A command can change an order after its plan was built; the next pass replans it
+    pub(super) fn plan_is_current(&self, plan: &OrderPlan) -> bool {
+        self.orders
+            .get(&plan.original.client_order_id())
+            .is_none_or(|context| context.order.last_event() == plan.original.last_event())
+    }
+
+    /// Emits planned order events and applies their fills to private position state.
     ///
     /// # Errors
     ///
@@ -1901,10 +2162,9 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let fills = ordered_fills(&plans);
 
-        let mut ledger = self.ledger.clone();
         let mut positions = self.positions.clone();
         for (_, _, fill) in &fills {
-            apply_fill(&mut ledger, &mut positions, fill.instrument_id, fill)?;
+            apply_fill(&mut positions, fill.instrument_id, fill)?;
         }
 
         for plan in &plans {
@@ -1930,12 +2190,7 @@ impl PrivateState {
                     .apply(event)?;
             }
 
-            apply_fill(
-                &mut self.ledger,
-                &mut self.positions,
-                report.instrument_id,
-                &report,
-            )?;
+            apply_fill(&mut self.positions, report.instrument_id, &report)?;
             self.orders
                 .get_mut(&id)
                 .expect("plan owns context")
@@ -2014,7 +2269,9 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let id = plan.original.client_order_id();
-        if plan.mapped
+        let authoritative = plan.mapped && !plan.incomplete_fills;
+
+        if authoritative
             && self.mutations.get(&id).is_some_and(|pending| {
                 pending.dispatched && pending.covered(&plan.result, plan.source_ts)
             })
@@ -2047,11 +2304,11 @@ impl PrivateState {
         }
 
         let context = self.orders.get_mut(&id).expect("plan owns context");
-        if plan.mapped {
+        if authoritative {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        if authoritative && plan.result.is_closed() {
             self.ledger.release(id);
         }
 
@@ -2105,9 +2362,8 @@ impl PrivateState {
             .lock()
             .expect("settlement barrier lock")
             .prepare(instrument.id, value, ts_event, exposure)?;
-        let mut ledger = self.ledger.clone();
         let mut positions = self.positions.clone();
-        if !apply_settlement(&mut ledger, &mut positions, instrument.id, value)? {
+        if !apply_settlement(&mut positions, instrument.id, value)? {
             return Ok(());
         }
 
@@ -2124,7 +2380,6 @@ impl PrivateState {
         );
 
         emitter.try_send_execution_report(ExecutionReport::Position(Box::new(report)))?;
-        self.ledger = ledger;
         self.positions = positions;
         self.positions_ts.insert(instrument.id, ts_event);
         Ok(())
@@ -2159,12 +2414,8 @@ impl RecoveryNotices {
         Ok(())
     }
 
-    pub(super) fn check_cash_initialized(&self, cash_initialized: bool) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cash_initialized || !self.received,
-            "private evidence changed during recovery before cash was initialized"
-        );
-        Ok(())
+    pub(super) fn received(&self) -> bool {
+        self.received
     }
 }
 
@@ -2243,16 +2494,50 @@ impl RecoveryOrderTerms {
 #[derive(Clone, Copy, Debug)]
 struct FillNotice {
     instrument: Option<InstrumentId>,
+    order: Option<VenueOrderId>,
+    disputed_order: Option<VenueOrderId>,
     ts_event: UnixNanos,
+    sequence: u64,
+}
+
+impl FillNotice {
+    fn is_accounted(&self, id: &TradeId, order: &PrivateOrder) -> bool {
+        self.order == order.order.venue_order_id()
+            && self
+                .instrument
+                .is_none_or(|id| id == order.order.instrument_id())
+            && order.accounted.contains(id)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct StartupCash {
+    started_at: UnixNanos,
+    latest_fill_ts: UnixNanos,
+}
+
+impl StartupCash {
+    pub(super) fn new(started_at: UnixNanos) -> Self {
+        Self {
+            started_at,
+            latest_fill_ts: UnixNanos::default(),
+        }
+    }
+
+    pub(super) fn covers(&self, balance_seconds: u64) -> bool {
+        balance_seconds >= self.latest_fill_ts.as_seconds()
+    }
 }
 
 #[derive(Debug, Default)]
 struct OrderNotice {
+    instrument: Option<InstrumentId>,
     filled: Decimal,
     updated: Option<UnixNanos>,
     confirmed_at: Option<UnixNanos>,
     partial: PartialOrderNotice,
     terms: Vec<PendingOrderTerms>,
+    sequence: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2364,10 +2649,11 @@ struct PendingOrderTerms {
     after_partial: PartialOrderNotice,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct PositionNotice {
     volume: Decimal,
     economics: Option<PositionEconomics>,
+    sequence: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2381,6 +2667,10 @@ pub(super) enum RecoveryContextError {
     )]
     Position,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("private order fill coverage is incomplete")]
+pub(super) struct IncompleteFillCoverage;
 
 #[derive(Debug, Deserialize)]
 struct PositionEconomics {
@@ -2416,6 +2706,7 @@ pub struct OrderPlan {
     external_before: Option<OrderStatusReport>,
     source_ts: UnixNanos,
     pub(super) mapped: bool,
+    pub(super) incomplete_fills: bool,
 }
 
 impl OrderPlan {
@@ -2435,24 +2726,6 @@ impl OrderPlan {
 
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
-    }
-
-    pub(super) fn can_defer(&self) -> bool {
-        if let Some(report) = &self.external {
-            return !self.has_events()
-                && report.order_status == self.original.status()
-                && report.quantity == self.original.quantity()
-                && report.filled_qty == self.original.filled_qty()
-                && report.price == self.original.price()
-                && report.expire_time == self.original.expire_time();
-        }
-
-        self.fresh.is_empty()
-            && self.after.is_empty()
-            && self
-                .before
-                .iter()
-                .all(|event| matches!(event, OrderEventAny::Accepted(_)))
     }
 }
 
@@ -2475,7 +2748,6 @@ fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, Option<OrderEventAny>, Fill
 }
 
 fn apply_settlement(
-    ledger: &mut AccountLedger,
     positions: &mut HashMap<InstrumentId, Decimal>,
     id: InstrumentId,
     value: Decimal,
@@ -2493,24 +2765,15 @@ fn apply_settlement(
         return Ok(false);
     }
 
-    let payout = if net > Decimal::ZERO {
-        net.checked_mul(value)
-    } else {
-        (-net).checked_mul(Decimal::ONE - value)
-    }
-    .context("settlement payout overflow")?;
-
-    ledger.note_cash_change(payout)?;
     positions.insert(id, Decimal::ZERO);
     Ok(true)
 }
 
 fn apply_fill(
-    ledger: &mut AccountLedger,
     positions: &mut HashMap<InstrumentId, Decimal>,
     instrument_id: InstrumentId,
     fill: &FillReport,
-) -> anyhow::Result<Decimal> {
+) -> anyhow::Result<()> {
     let net = positions
         .get(&instrument_id)
         .copied()
@@ -2525,17 +2788,8 @@ fn apply_fill(
     let next = net
         .checked_add(signed)
         .context("private position overflow")?;
-    let change = fill
-        .last_px
-        .as_decimal()
-        .checked_mul(-signed)
-        .and_then(|value| value.checked_add(next.min(Decimal::ZERO)))
-        .and_then(|value| value.checked_sub(net.min(Decimal::ZERO)))
-        .and_then(|value| value.checked_sub(fill.commission.as_decimal()))
-        .context("private fill cash overflow")?;
-    ledger.note_cash_change(change)?;
     positions.insert(instrument_id, next);
-    Ok(change)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2556,6 +2810,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        execution::account::ReservationId,
         http::{
             models::{BookSide, Event, Field, Fill, FixedPoint, Market, OutcomeSide},
             parse::parse_instrument,
@@ -2644,10 +2899,9 @@ mod tests {
         let mut state = PrivateState::new();
         state.restore(order);
         state.positions.insert(instrument.id, Decimal::ZERO);
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(ticket, Decimal::new(1_000_001, 4), HashMap::new())
+            .refresh(Decimal::new(1_000_001, 4), HashMap::new())
             .unwrap();
         state
     }
@@ -2673,9 +2927,7 @@ mod tests {
     #[rstest]
     #[case::new(false)]
     #[case::restored(true)]
-    fn unsent_denial_fences_only_tracked_orders_and_rejects_conflicting_venue_identity(
-        #[case] restored: bool,
-    ) {
+    fn unsent_denial_rejects_conflicting_venue_identity(#[case] restored: bool) {
         let instrument = instrument();
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id)
@@ -2689,32 +2941,19 @@ mod tests {
             state.restore(order.clone());
         }
 
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(
-                ticket,
+            .refresh(
                 Decimal::ONE,
                 HashMap::from([(ReservationId::Venue("external".into()), Decimal::new(25, 2))]),
             )
             .unwrap();
         let balance = state.ledger.balance().unwrap();
-        let ticket = state.ledger.begin_refresh();
         let (emitter, mut output) = emitter();
         state
             .deny_submission(&mut order, "local validation", &emitter)
             .unwrap();
         assert_eq!(order.status(), OrderStatus::Denied);
-
-        if restored {
-            assert_eq!(
-                state.ledger.check_refresh(ticket).unwrap_err().to_string(),
-                "stale Kalshi account refresh"
-            );
-        } else {
-            state.ledger.check_refresh(ticket).unwrap();
-        }
-
         assert_eq!(
             state
                 .source_order(&source(&instrument, OrderSide::Buy))
@@ -2851,11 +3090,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unchanged(true)]
-    #[case::changed(false)]
-    fn submission_ack_fences_refresh_and_cannot_replace_venue_evidence(
-        #[case] unchanged_quantity: bool,
-    ) {
+    fn submission_ack_cannot_replace_venue_evidence() {
         let instrument = instrument();
         let order = submitted(&instrument, OrderSide::Buy, "ack-client");
         let id = order.client_order_id();
@@ -2863,40 +3098,17 @@ mod tests {
         let (emitter, mut output) = emitter();
         state.ledger.reserve(id, Decimal::new(62, 2)).unwrap();
         let held = state.ledger.balance().unwrap();
-        let stale = state.ledger.begin_refresh();
         let venue_id = VenueOrderId::from("ack-venue");
         state
-            .acknowledge(
-                id,
-                venue_id,
-                UnixNanos::from(3),
-                Decimal::ZERO,
-                unchanged_quantity,
-                &emitter,
-            )
+            .acknowledge(id, venue_id, UnixNanos::from(3), Decimal::ZERO, &emitter)
             .unwrap();
         let accepted = output.try_recv().unwrap();
         assert!(matches!(
             accepted,
             ExecutionEvent::Order(OrderEventAny::Accepted(_))
         ));
-        assert_eq!(
-            state.ledger.check_refresh(stale).unwrap_err().to_string(),
-            "stale Kalshi account refresh"
-        );
-        assert_eq!(
-            state.ledger.refresh_locally_superseded(stale),
-            unchanged_quantity
-        );
         state
-            .acknowledge(
-                id,
-                venue_id,
-                UnixNanos::from(4),
-                Decimal::ZERO,
-                true,
-                &emitter,
-            )
+            .acknowledge(id, venue_id, UnixNanos::from(4), Decimal::ZERO, &emitter)
             .unwrap();
         assert_eq!(
             state
@@ -2905,7 +3117,6 @@ mod tests {
                     VenueOrderId::from("other-venue"),
                     UnixNanos::from(5),
                     Decimal::ZERO,
-                    true,
                     &emitter
                 )
                 .unwrap_err()
@@ -2926,11 +3137,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderSide::Buy, "99.550024", "0.75")]
-    #[case(OrderSide::Sell, "99.700174", "-0.75")]
+    #[case(OrderSide::Buy, "0.75")]
+    #[case(OrderSide::Sell, "-0.75")]
     fn partial_fill_accepts_and_updates_before_filling_once(
         #[case] side: OrderSide,
-        #[case] cash: &str,
         #[case] net: &str,
     ) {
         let instrument = instrument();
@@ -3048,12 +3258,6 @@ mod tests {
             state.positions[&instrument.id],
             net.parse::<Decimal>().unwrap()
         );
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, cash.parse().unwrap(), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), cash.parse::<Decimal>().unwrap());
         assert_eq!(
             state.orders[&report.client_order_id.unwrap()]
                 .order
@@ -3063,14 +3267,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, "99.550024", "0.75")]
-    #[case(true, "98.799899", "2.00")]
+    #[case(false, "0.75")]
+    #[case(true, "2.00")]
     fn cached_fill_is_accounted_without_routing_twice_and_survives_replay_eviction(
         #[case] terminal: bool,
-        #[case] cash: &str,
         #[case] net: &str,
     ) {
-        let cash: Decimal = cash.parse().unwrap();
         let net: Decimal = net.parse().unwrap();
         let instrument = instrument();
         let mut source = source(&instrument, OrderSide::Buy);
@@ -3124,15 +3326,9 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, cash, HashMap::new())
-            .unwrap();
         assert_eq!(output.len(), 0);
         assert!(!state.fills.contains(&fill.trade_id));
         assert_eq!(state.positions[&instrument.id], net);
-        assert_eq!(balance.total.as_decimal(), cash);
         assert_eq!(
             state.orders[&ClientOrderId::from("client-a")]
                 .order
@@ -3142,22 +3338,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case("0.75", "1", "100.7501")]
-    #[case("-0.75", "0", "100.7501")]
-    #[case("0.75", "0.42", "100.3151")]
-    #[case("-0.75", "0.42", "100.4351")]
-    fn settlement_uses_exact_payout_and_timestamp_without_inventing_a_fill(
+    #[case("0.75", "1")]
+    #[case("-0.75", "0.42")]
+    fn settlement_uses_exact_timestamp_without_inventing_a_fill(
         #[case] net: &str,
         #[case] value: &str,
-        #[case] cash: &str,
     ) {
         let instrument = instrument();
         let mut state = PrivateState::new();
-        let ticket = state.ledger.begin_refresh();
-        state
-            .ledger
-            .apply_refresh(ticket, "100.0001".parse().unwrap(), HashMap::new())
-            .unwrap();
         state.positions.insert(instrument.id, net.parse().unwrap());
         state
             .positions_ts
@@ -3217,13 +3405,6 @@ mod tests {
         assert_eq!(output.len(), 0);
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(124));
-        let ticket = state.ledger.begin_refresh();
-        let cash: Decimal = cash.parse().unwrap();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, cash, HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), cash);
     }
 
     #[rstest]
@@ -3346,15 +3527,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::buy_open(OrderSide::Buy, "0", "99.550024", "1.549924", "0.75")]
-    #[case::sell_open(OrderSide::Sell, "0", "99.700174", "1.700074", "-0.75")]
-    #[case::sell_reduce(OrderSide::Sell, "1", "100.450174", "2", "0.25")]
-    #[case::buy_reduce(OrderSide::Buy, "-1", "100.300024", "2", "-0.25")]
-    fn unresolved_reservation_consumes_only_cash_debits(
+    #[case::buy_open(OrderSide::Buy, "0", "0.75")]
+    #[case::sell_open(OrderSide::Sell, "0", "-0.75")]
+    #[case::sell_reduce(OrderSide::Sell, "1", "0.25")]
+    #[case::buy_reduce(OrderSide::Buy, "-1", "-0.25")]
+    fn unresolved_change_applies_fills_once_without_resolving_the_command(
         #[case] side: OrderSide,
         #[case] opening: &str,
-        #[case] total: &str,
-        #[case] retained: &str,
         #[case] position: &str,
         #[values(false, true)] mapped: bool,
     ) {
@@ -3365,11 +3544,6 @@ mod tests {
         state
             .positions
             .insert(instrument.id, opening.parse().unwrap());
-        state.ledger.reserve(id, Decimal::ONE).unwrap();
-        state
-            .ledger
-            .reserve_amendment(id, Decimal::from(2), Decimal::from(2), Decimal::ONE)
-            .unwrap();
         let command_id = UUID4::new();
         state.mutations.insert(
             id,
@@ -3393,7 +3567,6 @@ mod tests {
         let (emitter, mut output) = emitter();
         let mut fill = report(&source, &instrument, emitter.account_id());
         fill.commission = Money::from_decimal_exact(Decimal::new(1, 6), Currency::USD()).unwrap();
-        let mut holds = HashMap::from([(ReservationId::Client(id), Decimal::new(1, 2))]);
 
         for replay in 0..2 {
             let plan = state
@@ -3425,47 +3598,17 @@ mod tests {
                     "settlement has unmapped order evidence"
                 }
             );
-            let (balance, positions) = state
-                .preview(
-                    std::slice::from_ref(&plan),
-                    &state.positions,
-                    &[],
-                    total.parse().unwrap(),
-                    false,
-                    &mut holds,
-                )
+            let positions = state
+                .preview(std::slice::from_ref(&plan), &state.positions, &[])
                 .unwrap();
             assert_eq!(
                 positions[&instrument.id],
                 position.parse::<Decimal>().unwrap()
             );
-            assert_eq!(
-                balance.total.as_decimal(),
-                total.parse::<Decimal>().unwrap()
-            );
-            assert_eq!(
-                balance.locked.as_decimal(),
-                retained.parse::<Decimal>().unwrap()
-            );
-            assert_eq!(
-                balance.free.as_decimal(),
-                total.parse::<Decimal>().unwrap() - retained.parse::<Decimal>().unwrap()
-            );
-            assert_eq!(balance.currency, Currency::USD());
             state.apply_plans(vec![plan], &emitter).unwrap();
-            let ticket = state.ledger.begin_refresh();
-            state
-                .ledger
-                .apply_refresh(ticket, total.parse().unwrap(), holds.clone())
-                .unwrap();
             assert_eq!(
                 state.positions[&instrument.id],
                 position.parse::<Decimal>().unwrap()
-            );
-            assert_eq!(state.ledger.balance().unwrap(), balance);
-            assert_eq!(
-                state.ledger.reservation(id),
-                Some(retained.parse().unwrap())
             );
             assert_eq!(state.mutations[&id].command_id, command_id);
             assert_eq!(
@@ -3739,18 +3882,13 @@ mod tests {
     #[rstest]
     #[case(false)]
     #[case(true)]
-    fn reconnect_replays_cash_in_fill_time_order_across_orders(#[case] tied: bool) {
+    fn reconnect_replays_fills_in_time_order_across_orders(#[case] tied: bool) {
         let instrument = instrument();
         let close = submitted(&instrument, OrderSide::Sell, "client-z");
         let reopen = submitted(&instrument, OrderSide::Buy, "client-a");
         let mut state = state(close, &instrument);
         state.restore(reopen);
         state.positions.insert(instrument.id, Decimal::ONE);
-        let ticket = state.ledger.begin_refresh();
-        state
-            .ledger
-            .apply_refresh(ticket, Decimal::new(1, 4), HashMap::new())
-            .unwrap();
         let (emitter, mut output) = emitter();
         let mut closing = source(&instrument, OrderSide::Sell);
         closing.order_id = "z-close".into();
@@ -3800,16 +3938,10 @@ mod tests {
             }
         );
         assert_eq!(state.positions[&instrument.id], Decimal::ONE);
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, Decimal::new(98, 6), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), Decimal::new(98, 6));
     }
 
     #[rstest]
-    fn full_fill_and_stale_terminal_replay_preserve_the_completed_order_and_cash() {
+    fn full_fill_and_stale_terminal_replay_preserve_the_completed_order() {
         let instrument = instrument();
         let mut source = source(&instrument, OrderSide::Buy);
         source.status = VenueStatus::Executed;
@@ -3857,7 +3989,6 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
-        let ticket = state.ledger.begin_refresh();
         let venue_id = VenueOrderId::new_checked(&source.order_id).unwrap();
         state
             .acknowledge(
@@ -3865,11 +3996,9 @@ mod tests {
                 venue_id,
                 UnixNanos::from(546),
                 source.fill_count_fp.0,
-                false,
                 &emitter,
             )
             .unwrap();
-        assert!(state.ledger.check_refresh(ticket).is_ok());
         assert!(!state.notices_orders.contains_key(&venue_id));
         assert!(output.try_recv().is_err());
         assert!(
@@ -3887,18 +4016,12 @@ mod tests {
             OrderStatus::Filled
         );
         assert_eq!(state.positions[&instrument.id], Decimal::from(2));
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, "98.799899".parse().unwrap(), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), "98.799899".parse().unwrap());
     }
 
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn external_cached_metadata_routes_reports_and_applies_account_evidence_once(
+    fn external_cached_metadata_routes_reports_and_applies_position_evidence_once(
         #[case] acknowledged: bool,
     ) {
         let instrument = instrument();
@@ -3994,12 +4117,6 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
         assert_eq!(output.len(), 1);
         assert_eq!(state.positions[&instrument.id], "0.75".parse().unwrap());
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, "99.550024".parse().unwrap(), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), "99.550024".parse().unwrap());
     }
 
     #[rstest]
@@ -4029,40 +4146,13 @@ mod tests {
     }
 
     #[rstest]
-    fn warmed_recovery_requires_evidence_for_changed_cash() {
-        let instrument = instrument();
-        let state = state(
-            submitted(&instrument, OrderSide::Buy, "client-a"),
-            &instrument,
-        );
-        let mut holds = HashMap::new();
-
-        let error = state
-            .preview(
-                &[],
-                &state.positions,
-                &[],
-                Decimal::from(101),
-                true,
-                &mut holds,
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Kalshi account changed during recovery without matching execution evidence"
-        );
-    }
-
-    #[rstest]
-    #[case::buy(false, true, OrderSide::Buy, "99.550024", "0.75")]
-    #[case::partial(false, false, OrderSide::Buy, "99.550024", "0.75")]
-    #[case::sell_without_client_id(true, true, OrderSide::Sell, "99.700174", "-0.75")]
+    #[case::buy(false, true, OrderSide::Buy, "0.75")]
+    #[case::partial(false, false, OrderSide::Buy, "0.75")]
+    #[case::sell_without_client_id(true, true, OrderSide::Sell, "-0.75")]
     fn unknown_external_recovery_preserves_core_economics_and_owned_context(
         #[case] empty_id: bool,
         #[case] terminal: bool,
         #[case] side: OrderSide,
-        #[case] cash: &str,
         #[case] net: &str,
     ) {
         use nautilus_live::testing::ExecutionHarness;
@@ -4198,12 +4288,6 @@ mod tests {
             [fill.trade_id].into_iter().collect()
         );
         assert_eq!(state.positions[&instrument.id], net.parse().unwrap());
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, cash.parse().unwrap(), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), cash.parse().unwrap());
     }
 
     #[rstest]
@@ -4226,16 +4310,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderStatus::Accepted, false, "100.0001", "0")]
-    #[case(OrderStatus::Accepted, true, "100.0001", "0")]
-    #[case(OrderStatus::Canceled, false, "100.0001", "0")]
-    #[case(OrderStatus::Canceled, true, "100.0001", "0")]
-    #[case(OrderStatus::PartiallyFilled, false, "99.550024", "0.75")]
-    #[case(OrderStatus::PartiallyFilled, true, "99.550024", "0.75")]
+    #[case(OrderStatus::Accepted, false, "0")]
+    #[case(OrderStatus::Accepted, true, "0")]
+    #[case(OrderStatus::Canceled, false, "0")]
+    #[case(OrderStatus::Canceled, true, "0")]
+    #[case(OrderStatus::PartiallyFilled, false, "0.75")]
+    #[case(OrderStatus::PartiallyFilled, true, "0.75")]
     fn restore_preserves_execution_progress_when_timestamps_tie(
         #[case] progressed_status: OrderStatus,
         #[case] cached_ahead: bool,
-        #[case] cash: &str,
         #[case] net: &str,
     ) {
         let instrument = instrument();
@@ -4267,7 +4350,6 @@ mod tests {
                     source.order_id.as_str().into(),
                     ts_event,
                     Decimal::ZERO,
-                    true,
                     &emitter,
                 )
                 .unwrap();
@@ -4305,17 +4387,11 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, cash.parse().unwrap(), HashMap::new())
-            .unwrap();
         assert_eq!(state.orders[&id].order.status(), progressed_status);
         assert_eq!(
             state.positions[&instrument.id],
             net.parse::<Decimal>().unwrap()
         );
-        assert_eq!(balance.total.as_decimal(), cash.parse::<Decimal>().unwrap());
         assert_eq!(output.len(), 0);
     }
 
@@ -4346,11 +4422,9 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
 
         while output.try_recv().is_ok() {}
-        let ticket = state.ledger.begin_refresh();
-        let total: Decimal = "98.799899".parse().unwrap();
         state
             .ledger
-            .apply_refresh(ticket, total, HashMap::new())
+            .refresh("98.799899".parse().unwrap(), HashMap::new())
             .unwrap();
         state.orders.clear();
         state.bindings.clear();
@@ -4369,16 +4443,6 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
         assert_eq!(state.positions[&instrument.id], Decimal::from(2));
         assert_eq!(output.len(), 0);
-        let ticket = state.ledger.begin_refresh();
-        assert_eq!(
-            state
-                .ledger
-                .apply_refresh(ticket, total, HashMap::new())
-                .unwrap()
-                .total
-                .as_decimal(),
-            total
-        );
     }
 
     #[rstest]
@@ -4422,49 +4486,27 @@ mod tests {
             .seed_positions([(instrument.id, Decimal::new(75, 2), UnixNanos::from(123))])
             .unwrap();
 
-        let settlements = [Settlement {
+        let settlement = |ts_event| Settlement {
             instrument_id: instrument.id,
             value: Decimal::ONE,
-            ts_event: UnixNanos::from(124),
+            ts_event: UnixNanos::from(ts_event),
             net: None,
-        }];
+        };
+
+        let settlements = [settlement(124)];
 
         let openings = state.openings(&[], &[], &settlements).unwrap();
-        let mut holds = HashMap::from([(
-            ReservationId::Client(ClientOrderId::from("pending")),
-            Decimal::from(2),
-        )]);
         assert_eq!(
             state
-                .preview(
-                    &[],
-                    &openings,
-                    &settlements,
-                    Decimal::ONE,
-                    false,
-                    &mut holds
-                )
+                .preview(&[], &openings, &[settlement(122)])
                 .unwrap_err()
                 .to_string(),
-            "insufficient Kalshi cash for admission holds"
+            "settlement precedes collected execution evidence"
         );
-        assert!(state.ledger.total_is_unknown());
         assert_eq!(state.positions, openings);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(123));
-        let (balance, projected) = state
-            .preview(
-                &[],
-                &openings,
-                &settlements,
-                Decimal::ONE,
-                false,
-                &mut HashMap::new(),
-            )
-            .unwrap();
+        let projected = state.preview(&[], &openings, &settlements).unwrap();
         assert_eq!(projected[&instrument.id], Decimal::ZERO);
-        assert_eq!(balance.total.as_decimal(), Decimal::ONE);
-        assert_eq!(balance.free.as_decimal(), Decimal::ONE);
-        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert!(state.ledger.total_is_unknown());
         assert_eq!(state.positions, openings);
     }
@@ -4533,6 +4575,116 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[rstest]
+    #[case::order_notice(true)]
+    #[case::fill_notice(false)]
+    fn canceled_order_waits_for_its_own_notified_fills(#[case] order_notice: bool) {
+        let instrument = instrument();
+        let mut lagging = source(&instrument, OrderSide::Buy);
+        lagging.status = VenueStatus::Canceled;
+        lagging.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let mut complete = lagging.clone();
+        complete.fill_count_fp = FixedPoint(Decimal::new(125, 2));
+        let mut other = lagging.clone();
+        other.order_id = "order-b".to_string();
+        other.client_order_id = "client-b".to_string();
+        other.fill_count_fp = FixedPoint(Decimal::ZERO);
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        state.restore(submitted(&instrument, OrderSide::Buy, "client-b"));
+        let (emitter, _output) = emitter();
+        let first = report(&lagging, &instrument, emitter.account_id());
+        let mut second = first.clone();
+        second.trade_id = TradeId::from("fill-b");
+        second.last_qty = Quantity::from("0.50");
+        second.ts_event = UnixNanos::from(first.ts_event.as_u64() + 1);
+        let messages: Value =
+            serde_json::from_str(include_str!("../../test_data/websocket_messages.json")).unwrap();
+
+        if order_notice {
+            let mut notice = messages["order_updated_payload"].clone();
+            notice["order_id"] = serde_json::json!(lagging.order_id);
+            notice["fill_count_fp"] = serde_json::json!("1.25");
+            state.notice_order(&notice, false).unwrap();
+        } else {
+            let mut notice = messages["fill_native"]["msg"].clone();
+            notice["trade_id"] = serde_json::json!(second.trade_id.as_str());
+            notice["fill_id"] = serde_json::json!(second.trade_id.as_str());
+            notice["order_id"] = serde_json::json!(lagging.order_id);
+            notice["market_ticker"] = serde_json::json!(lagging.ticker);
+            state.notice_fill(&notice).unwrap();
+        }
+
+        let plan = |source: &VenueOrder, fills: &[FillReport]| {
+            state
+                .plan_order(source, fills, &instrument, &emitter, UnixNanos::from(543))
+                .unwrap()
+                .unwrap()
+        };
+
+        let trades = |plan: &OrderPlan| {
+            plan.fresh
+                .iter()
+                .map(|(_, fill)| fill.trade_id)
+                .collect::<Vec<_>>()
+        };
+
+        let held = plan(&lagging, std::slice::from_ref(&first));
+        let unrelated = plan(&other, &[]);
+        let covered = plan(&complete, &[first.clone(), second.clone()]);
+
+        assert_eq!(trades(&held), [first.trade_id]);
+        assert!(held.after.is_empty());
+        assert_eq!(held.result.status(), OrderStatus::PartiallyFilled);
+        assert!(matches!(
+            unrelated.after.as_slice(),
+            [OrderEventAny::Canceled(_)]
+        ));
+        assert_eq!(trades(&covered), [first.trade_id, second.trade_id]);
+        assert!(matches!(
+            covered.after.as_slice(),
+            [OrderEventAny::Canceled(_)]
+        ));
+    }
+
+    #[rstest]
+    fn acknowledgement_after_planning_makes_the_plan_stale() {
+        let instrument = instrument();
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.fill_count_fp = FixedPoint(Decimal::ZERO);
+        source.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let (emitter, _output) = emitter();
+        let planned = state
+            .plan_order(&source, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap()
+            .unwrap();
+        let current_before = state.plan_is_current(&planned);
+
+        state
+            .acknowledge(
+                ClientOrderId::from("client-a"),
+                VenueOrderId::from(source.order_id.as_str()),
+                UnixNanos::from(600),
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        let replanned = state
+            .plan_order(&source, &[], &instrument, &emitter, UnixNanos::from(544))
+            .unwrap()
+            .unwrap();
+
+        assert!(current_before);
+        assert!(!state.plan_is_current(&planned));
+        assert!(state.plan_is_current(&replanned));
     }
 
     #[rstest]
@@ -4636,17 +4788,6 @@ mod tests {
             OrderStatus::Canceled
         );
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
-        let ticket = state.ledger.begin_refresh();
-        let cash: Decimal = "100.0001".parse().unwrap();
-        assert_eq!(
-            state
-                .ledger
-                .apply_refresh(ticket, cash, HashMap::new())
-                .unwrap()
-                .total
-                .as_decimal(),
-            cash
-        );
     }
 
     #[rstest]
@@ -4698,9 +4839,6 @@ mod tests {
                         ts_event: UnixNanos::from(150),
                         net: None
                     }],
-                    "100.0001".parse().unwrap(),
-                    false,
-                    &mut HashMap::new()
                 )
                 .unwrap_err()
                 .to_string(),
@@ -4748,11 +4886,9 @@ mod tests {
         while output.try_recv().is_ok() {}
         let id = ClientOrderId::from("client-a");
         let total: Decimal = "99.550024".parse().unwrap();
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(
-                ticket,
+            .refresh(
                 total,
                 HashMap::from([(ReservationId::Client(id), Decimal::new(5, 1))]),
             )
@@ -4785,11 +4921,7 @@ mod tests {
             Quantity::from("0.75")
         );
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, total, HashMap::new())
-            .unwrap();
+        let balance = state.ledger.balance().unwrap();
         assert_eq!(balance.total.as_decimal(), total);
         assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
         assert_eq!(balance.free.as_decimal(), total);
@@ -4858,6 +4990,7 @@ mod tests {
                     realized_pnl_dollars: position.realized_pnl_dollars,
                     fees_paid_dollars: position.fees_paid_dollars,
                 }),
+                sequence: 0,
             },
         );
 
@@ -4873,13 +5006,18 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans[..1], &RecoveryNotices::default())
+                .check_notices(
+                    &snapshot,
+                    &plans[..1],
+                    &RecoveryNotices::default(),
+                    u64::MAX
+                )
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         assert_eq!(state.orders.len(), 1);
         state
@@ -4889,7 +5027,7 @@ mod tests {
             .volume = Decimal::new(225, 2);
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -4901,7 +5039,7 @@ mod tests {
             .volume = Decimal::new(150, 2);
         state.apply_plans(plans, &emitter).unwrap();
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         state
             .notices_positions
@@ -4910,7 +5048,7 @@ mod tests {
             .volume = Decimal::new(225, 2);
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -4955,10 +5093,404 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover received fill identities"
+        );
+    }
+
+    #[rstest]
+    fn rest_fill_with_a_different_venue_order_id_keeps_the_notice_pending() {
+        let instrument = instrument();
+        let mut resting = source(&instrument, OrderSide::Buy);
+        resting.fill_count_fp = FixedPoint(Decimal::ZERO);
+        resting.remaining_count_fp = FixedPoint(Decimal::from(2));
+        resting.yes_price_dollars = FixedPoint(Decimal::new(600_000, 6));
+        resting.no_price_dollars = FixedPoint(Decimal::new(400_000, 6));
+        let client_id = ClientOrderId::from("client-a");
+        let expected_order = VenueOrderId::from(resting.order_id.as_str());
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let (emitter, mut output) = emitter();
+        state
+            .acknowledge(
+                client_id,
+                expected_order,
+                timestamp(&resting.created_time).unwrap(),
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_id && event.venue_order_id == expected_order
+        ));
+        assert!(output.try_recv().is_err());
+
+        let mut message =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill_native"]
+                .clone();
+        let ws_ts_ms = 1_792_112_523_000_u64;
+        message["msg"]["trade_id"] = "current-fill".into();
+        message["msg"]["fill_id"] = "current-fill".into();
+        message["msg"]["order_id"] = serde_json::json!(resting.order_id);
+        message["msg"]["market_ticker"] = serde_json::json!(resting.ticker);
+        message["msg"]["ts_ms"] = serde_json::json!(ws_ts_ms);
+        let message = serde_json::from_value(message).unwrap();
+        state.notice(&message, false).unwrap();
+        let cutoff = state.begin_recovery();
+        let trade_id = TradeId::from("current-fill");
+        let ws_ts = UnixNanos::from(ws_ts_ms * 1_000_000);
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut candidate: Fill =
+            serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        candidate.fill_id = "current-fill".into();
+        candidate.trade_id = "current-fill".into();
+        candidate.ticker = resting.ticker.clone();
+        candidate.market_ticker = resting.ticker.clone();
+        candidate.book_side = resting.book_side;
+        candidate.outcome_side = resting.outcome_side;
+        candidate.yes_price_dollars = resting.yes_price_dollars;
+        candidate.no_price_dollars = resting.no_price_dollars;
+        candidate.count_fp = FixedPoint(Decimal::new(75, 2));
+        candidate.order_id = "order-b".into();
+        let rest_ts = timestamp(&candidate.created_time).unwrap();
+        assert_ne!(ws_ts, rest_ts);
+
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![resting.clone()],
+            fills: vec![candidate.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+        assert_eq!(
+            state
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), cutoff,)
+                .unwrap_err()
+                .to_string(),
+            "REST recovery does not yet cover received fill identities"
+        );
+        assert_eq!(snapshot.fills.len(), 1);
+        assert_eq!(snapshot.fills[0].order_id, "order-b");
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+        assert_eq!(state.notices_fills[&trade_id].ts_event, ws_ts);
+
+        let waiting = snapshot
+            .fills
+            .iter()
+            .filter(|fill| fill.order_id == resting.order_id)
+            .count();
+        assert_eq!(waiting, 0);
+        let plan = state
+            .plan_order(&resting, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap()
+            .unwrap();
+        assert!(plan.fresh.is_empty());
+        assert_eq!(plan.result.filled_qty().as_decimal(), Decimal::ZERO);
+        assert_eq!(plan.result.status(), OrderStatus::Accepted);
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        let mut filled_events = 0;
+
+        while let Ok(event) = output.try_recv() {
+            if matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))) {
+                filled_events += 1;
+            }
+        }
+        assert_eq!(filled_events, 0);
+        assert_eq!(
+            state.orders[&client_id].order.filled_qty().as_decimal(),
+            Decimal::ZERO
+        );
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+
+        let mut matched = candidate;
+        matched.order_id = resting.order_id.clone();
+        let mut filled_source = resting;
+        filled_source.fill_count_fp = matched.count_fp;
+        filled_source.remaining_count_fp = FixedPoint(Decimal::new(125, 2));
+        let report = reports::fill(
+            &matched,
+            &instrument,
+            emitter.account_id(),
+            &filled_source,
+            UnixNanos::from(544),
+        )
+        .unwrap();
+        let plan = state
+            .plan_order(
+                &filled_source,
+                std::slice::from_ref(&report),
+                &instrument,
+                &emitter,
+                UnixNanos::from(544),
+            )
+            .unwrap()
+            .unwrap();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![filled_source],
+            fills: vec![matched.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(544),
+        };
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            )
+            .unwrap();
+        assert_eq!(state.notices_fills[&trade_id].order, Some(expected_order));
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        state.clear_notices(cutoff);
+        assert!(!state.notices_fills.contains_key(&trade_id));
+
+        let mut events = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 1);
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &events[0] else {
+            panic!("expected one owned OrderFilled");
+        };
+        assert_eq!(filled.client_order_id, client_id);
+        assert_eq!(filled.venue_order_id, expected_order);
+        assert_eq!(filled.trade_id, TradeId::from(matched.fill_id.as_str()));
+        assert_eq!(filled.ts_event, timestamp(&matched.created_time).unwrap());
+        assert_eq!(filled.last_qty.as_decimal(), matched.count_fp.0);
+        assert_eq!(filled.last_px.as_decimal(), matched.yes_price_dollars.0);
+        assert_eq!(filled.commission.unwrap().as_decimal(), matched.fee_cost.0);
+        assert_eq!(
+            state.orders[&client_id].order.filled_qty().as_decimal(),
+            matched.count_fp.0
+        );
+    }
+
+    #[rstest]
+    fn recovery_delivers_the_corrected_fill_once_for_the_noticed_order() {
+        let instrument = instrument();
+        let mut resting = source(&instrument, OrderSide::Buy);
+        resting.fill_count_fp = FixedPoint(Decimal::ZERO);
+        resting.remaining_count_fp = FixedPoint(Decimal::from(2));
+        resting.yes_price_dollars = FixedPoint(Decimal::new(600_000, 6));
+        resting.no_price_dollars = FixedPoint(Decimal::new(400_000, 6));
+        resting.client_order_id = "client-a".into();
+        let mut other = resting.clone();
+        other.order_id = "order-b".into();
+        other.client_order_id = "client-b".into();
+        let client_a = ClientOrderId::from("client-a");
+        let client_b = ClientOrderId::from("client-b");
+        let venue_a = VenueOrderId::from(resting.order_id.as_str());
+        let venue_b = VenueOrderId::from(other.order_id.as_str());
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        state.restore(submitted(&instrument, OrderSide::Buy, "client-b"));
+        let (emitter, mut output) = emitter();
+        let accepted_at = timestamp(&resting.created_time).unwrap();
+        state
+            .acknowledge(client_a, venue_a, accepted_at, Decimal::ZERO, &emitter)
+            .unwrap();
+        state
+            .acknowledge(client_b, venue_b, accepted_at, Decimal::ZERO, &emitter)
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_a && event.venue_order_id == venue_a
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == client_b && event.venue_order_id == venue_b
+        ));
+        assert!(output.try_recv().is_err());
+
+        let fill_id = "fill-f";
+        let mut message =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill_native"]
+                .clone();
+        let ws_ts_ms = 1_792_112_523_000_u64;
+        message["msg"]["trade_id"] = fill_id.into();
+        message["msg"]["fill_id"] = fill_id.into();
+        message["msg"]["order_id"] = serde_json::json!(resting.order_id);
+        message["msg"]["market_ticker"] = serde_json::json!(resting.ticker);
+        message["msg"]["ts_ms"] = serde_json::json!(ws_ts_ms);
+        let named = serde_json::from_value(message.clone()).unwrap();
+        state.notice(&named, false).unwrap();
+        message["msg"].as_object_mut().unwrap().remove("order_id");
+        let replay = serde_json::from_value(message).unwrap();
+        state.notice(&replay, false).unwrap();
+        let cutoff = state.begin_recovery();
+        let trade_id = TradeId::from(fill_id);
+        let ws_ts = UnixNanos::from(ws_ts_ms * 1_000_000);
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut candidate: Fill =
+            serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        candidate.fill_id = fill_id.into();
+        candidate.trade_id = fill_id.into();
+        candidate.ticker = resting.ticker.clone();
+        candidate.market_ticker = resting.ticker.clone();
+        candidate.book_side = resting.book_side;
+        candidate.outcome_side = resting.outcome_side;
+        candidate.yes_price_dollars = resting.yes_price_dollars;
+        candidate.no_price_dollars = resting.no_price_dollars;
+        candidate.count_fp = FixedPoint(Decimal::new(75, 2));
+        candidate.order_id = other.order_id.clone();
+        let rest_ts = timestamp(&candidate.created_time).unwrap();
+        assert_ne!(ws_ts, rest_ts);
+
+        let mut claimed_by_other = other.clone();
+        claimed_by_other.fill_count_fp = candidate.count_fp;
+        claimed_by_other.remaining_count_fp = FixedPoint(Decimal::new(125, 2));
+        let cutoff_meta = serde_json::from_value(fixtures["cutoff"].clone()).unwrap();
+        let mismatched = super::super::KalshiExecutionSnapshot {
+            orders: vec![resting.clone(), claimed_by_other],
+            fills: vec![candidate.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: cutoff_meta,
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+
+        let recover = |state: &mut PrivateState,
+                       snapshot: &super::super::KalshiExecutionSnapshot|
+         -> anyhow::Result<()> {
+            let mut plans = Vec::new();
+
+            for source in &snapshot.orders {
+                let mut reports = Vec::new();
+
+                for fill in snapshot
+                    .fills
+                    .iter()
+                    .filter(|fill| fill.order_id == source.order_id)
+                {
+                    let mut report = reports::fill(
+                        fill,
+                        &instrument,
+                        emitter.account_id(),
+                        source,
+                        snapshot.ts_init,
+                    )?;
+                    let tracked = state
+                        .source_order(source)?
+                        .context("tracked order missing")?;
+                    report.client_order_id = Some(tracked.client_order_id());
+                    reports.push(report);
+                }
+
+                if let Some(plan) =
+                    state.plan_order(source, &reports, &instrument, &emitter, snapshot.ts_init)?
+                {
+                    plans.push(plan);
+                }
+            }
+
+            let coverage =
+                state.check_notices(snapshot, &plans, &RecoveryNotices::default(), cutoff);
+            state.apply_plans(plans, &emitter)?;
+
+            if coverage.is_ok() {
+                state.clear_notices(cutoff);
+            }
+
+            coverage
+        };
+
+        let wrong_report = reports::fill(
+            &candidate,
+            &instrument,
+            emitter.account_id(),
+            &mismatched.orders[1],
+            mismatched.ts_init,
+        )
+        .unwrap();
+        let admission = state.admit_reports(&Cache::default(), &[], &[wrong_report], None);
+        assert_eq!(
+            admission.unwrap_err().to_string(),
+            "REST fill report conflicts with a pending Kalshi fill notice"
+        );
+        assert!(!state.reports_admitted);
+
+        let first = recover(&mut state, &mismatched);
+        assert!(first.is_err(), "mismatched recovery must stay incomplete");
+        assert!(
+            output.try_recv().is_err(),
+            "mismatched row must not emit a fill"
+        );
+        assert_eq!(state.notices_fills[&trade_id].order, Some(venue_a));
+        assert_eq!(state.notices_fills[&trade_id].ts_event, ws_ts);
+        assert_eq!(
+            state.orders[&client_a].order.filled_qty().as_decimal(),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            state.orders[&client_b].order.filled_qty().as_decimal(),
+            Decimal::ZERO
+        );
+
+        let mut matched = candidate;
+        matched.order_id = resting.order_id.clone();
+        let mut filled_source = resting;
+        filled_source.fill_count_fp = matched.count_fp;
+        filled_source.remaining_count_fp = FixedPoint(Decimal::new(125, 2));
+        let corrected = super::super::KalshiExecutionSnapshot {
+            orders: vec![filled_source, other],
+            fills: vec![matched.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(544),
+        };
+        recover(&mut state, &corrected).unwrap();
+        assert!(!state.notices_fills.contains_key(&trade_id));
+        recover(&mut state, &corrected).unwrap();
+
+        let mut events = Vec::new();
+
+        while let Ok(event) = output.try_recv() {
+            events.push(event);
+        }
+
+        assert_eq!(events.len(), 1);
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &events[0] else {
+            panic!("expected one owned OrderFilled");
+        };
+        assert_eq!(filled.client_order_id, client_a);
+        assert_eq!(filled.venue_order_id, venue_a);
+        assert_eq!(filled.trade_id, TradeId::from(matched.fill_id.as_str()));
+        assert_eq!(filled.trade_id, trade_id);
+        assert_eq!(filled.ts_event, timestamp(&matched.created_time).unwrap());
+        assert_eq!(filled.last_qty.as_decimal(), matched.count_fp.0);
+        assert_eq!(filled.last_px.as_decimal(), matched.yes_price_dollars.0);
+        assert_eq!(filled.commission.unwrap().as_decimal(), matched.fee_cost.0);
+        assert_eq!(
+            state.orders[&client_a].order.filled_qty().as_decimal(),
+            matched.count_fp.0
+        );
+        assert_eq!(
+            state.orders[&client_b].order.filled_qty().as_decimal(),
+            Decimal::ZERO
         );
     }
 
@@ -5032,7 +5564,7 @@ mod tests {
         concurrent.record(&notice).unwrap();
 
         let result = state
-            .check_notices(&snapshot, &[], &concurrent)
+            .check_notices(&snapshot, &[], &concurrent, u64::MAX)
             .map_err(|e| e.to_string());
 
         assert_eq!(
@@ -5097,7 +5629,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5111,7 +5643,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &retry)
+                .check_notices(&snapshot, &[], &retry, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5127,7 +5659,7 @@ mod tests {
 
             assert_eq!(
                 state
-                    .check_notices(&snapshot, &[], &retry)
+                    .check_notices(&snapshot, &[], &retry, u64::MAX)
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified order terms",
@@ -5139,7 +5671,7 @@ mod tests {
             );
             assert_eq!(
                 state
-                    .check_notices(&snapshot, &[], &retry)
+                    .check_notices(&snapshot, &[], &retry, u64::MAX)
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified update time",
@@ -5148,7 +5680,7 @@ mod tests {
             snapshot.orders[0] = another;
             assert_eq!(
                 state
-                    .check_notices(&snapshot, &[], &retry)
+                    .check_notices(&snapshot, &[], &retry, u64::MAX)
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified order terms",
@@ -5162,7 +5694,9 @@ mod tests {
             snapshot.orders[0].remaining_count_fp = FixedPoint(Decimal::ZERO);
         }
 
-        state.check_notices(&snapshot, &[], &retry).unwrap();
+        state
+            .check_notices(&snapshot, &[], &retry, u64::MAX)
+            .unwrap();
     }
 
     #[rstest]
@@ -5201,14 +5735,16 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 state
-                    .check_notices(&snapshot, &[], &notices)
+                    .check_notices(&snapshot, &[], &notices, u64::MAX)
                     .unwrap_err()
                     .to_string(),
                 "REST recovery does not yet cover received fill identities",
             );
             snapshot.fills.push(fill);
         } else {
-            state.check_notices(&snapshot, &[], &notices).unwrap();
+            state
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .unwrap();
         }
 
         state.invalidate();
@@ -5216,7 +5752,7 @@ mod tests {
         snapshot.orders[0].yes_price_dollars = FixedPoint(Decimal::new(70, 2));
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5227,13 +5763,15 @@ mod tests {
             jiff::Timestamp::from_nanosecond(i128::from(first_version.as_u64()) + 1).unwrap(),
         );
         snapshot.orders[0].client_order_id = "amended-client-id".into();
-        state.check_notices(&snapshot, &[], &notices).unwrap();
+        state
+            .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .unwrap();
         state.invalidate();
 
         let newer = std::mem::replace(&mut snapshot.orders[0], order);
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified update time",
@@ -5243,7 +5781,7 @@ mod tests {
         snapshot.orders[0] = newer;
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5309,7 +5847,7 @@ mod tests {
         let notices = RecoveryNotices::default();
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             if partial && !same_millisecond {
@@ -5328,7 +5866,7 @@ mod tests {
         snapshot.orders[0] = original;
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5338,7 +5876,9 @@ mod tests {
             jiff::Timestamp::from_nanosecond(i128::from(version.as_u64()) + 2_000_000).unwrap(),
         );
         snapshot.orders[0] = amended;
-        state.check_notices(&snapshot, &[], &notices).unwrap();
+        state
+            .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .unwrap();
     }
 
     #[rstest]
@@ -5367,7 +5907,7 @@ mod tests {
             .unwrap();
 
         // The failed pass can see an exact match from before either amendment
-        let covered = state.check_order_notices([&latest]);
+        let covered = state.check_order_notices([&latest], u64::MAX);
 
         if versioned {
             assert_eq!(
@@ -5387,7 +5927,7 @@ mod tests {
             Field::Value(jiff::Timestamp::from_nanosecond(stale_version + 1_000_000).unwrap());
         assert_eq!(
             state
-                .check_order_notices([&intermediate])
+                .check_order_notices([&intermediate], u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -5395,7 +5935,7 @@ mod tests {
 
         latest.last_update_time =
             Field::Value(jiff::Timestamp::from_nanosecond(stale_version + 2_000_000).unwrap());
-        state.check_order_notices([&latest]).unwrap();
+        state.check_order_notices([&latest], u64::MAX).unwrap();
     }
 
     #[rstest]
@@ -5440,7 +5980,7 @@ mod tests {
         let notices = RecoveryNotices::default();
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &notices)
+                .check_notices(&snapshot, &[], &notices, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified fills",
@@ -5452,7 +5992,9 @@ mod tests {
             jiff::Timestamp::from_nanosecond(i128::from(version.as_u64()) + 1_000_000).unwrap(),
         );
         snapshot.orders[0] = amended;
-        state.check_notices(&snapshot, &[], &notices).unwrap();
+        state
+            .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .unwrap();
     }
 
     #[rstest]
@@ -5565,13 +6107,13 @@ mod tests {
         concurrent.record(&position_notice).unwrap();
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &concurrent)
+                .check_notices(&snapshot, &plans, &concurrent, u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
 
         let mut future =
@@ -5582,8 +6124,9 @@ mod tests {
         let future = serde_json::from_value(future).unwrap();
         state.notice(&future, false).unwrap();
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
+        state.record_execution(&plans);
         assert_eq!(
             state.notices_fills[&TradeId::from("current-fill")].ts_event,
             plans[0].source_ts
@@ -5592,7 +6135,7 @@ mod tests {
         snapshot.positions[0].position_fp = FixedPoint(Decimal::ZERO);
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST position does not yet cover notified economics"
@@ -5611,13 +6154,14 @@ mod tests {
                     realized_pnl_dollars: other_position.realized_pnl_dollars,
                     fees_paid_dollars: other_position.fees_paid_dollars,
                 }),
+                sequence: 0,
             },
         );
 
         snapshot.positions.push(other_position);
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -5632,7 +6176,7 @@ mod tests {
         state.notice(&mismatched, false).unwrap();
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover received fill identities"
@@ -5640,7 +6184,7 @@ mod tests {
 
         state.notice(&fill_notice, false).unwrap();
         state.notices_positions.clear();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         state.notice(&fill_notice, false).unwrap();
         let position_updated = snapshot.positions[0].last_updated_ts;
         snapshot.positions[0].last_updated_ts = "2100-01-01T00:00:00Z".parse().unwrap();
@@ -5663,16 +6207,17 @@ mod tests {
             PositionNotice {
                 volume: Decimal::new(300, 2),
                 economics: Some(position_economics()),
+                sequence: 0,
             },
         );
 
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         state.notice(&fill_notice, false).unwrap();
         state.notices_positions.clear();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         assert!(state.has_fill_notice(instrument.id));
         assert_eq!(
             state.covered_fills[&instrument.id],
@@ -5683,12 +6228,13 @@ mod tests {
             PositionNotice {
                 volume: Decimal::new(300, 2),
                 economics: Some(position_economics()),
+                sequence: 0,
             },
         );
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -5696,9 +6242,9 @@ mod tests {
 
         snapshot.positions[0].last_updated_ts = position_updated;
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         assert!(!state.has_fill_notice(instrument.id));
 
         state.notices_positions.insert(
@@ -5706,12 +6252,13 @@ mod tests {
             PositionNotice {
                 volume: Decimal::new(300, 2),
                 economics: Some(position_economics()),
+                sequence: 0,
             },
         );
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+                .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -5797,19 +6344,19 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
-            .check_notices(&snapshot, &plans, &RecoveryNotices::default())
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         state.apply_plans(plans, &emitter).unwrap();
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert!(
             state
@@ -5942,16 +6489,6 @@ mod tests {
         state
             .settle(&instrument, Decimal::ONE, timestamp, timestamp, &emitter)
             .unwrap();
-        let total = state
-            .ledger
-            .clone()
-            .apply_refresh(
-                state.ledger.begin_refresh(),
-                "100.300024".parse().unwrap(),
-                HashMap::new(),
-            )
-            .unwrap()
-            .total;
         let prior_trade = fill.trade_id;
         fill.trade_id = TradeId::from("late-unapplied");
         fill.last_qty = Quantity::from("0.25");
@@ -5975,7 +6512,6 @@ mod tests {
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert!(state.admit_reports(&cache, &[], &[fill], None).is_err());
         assert!(state.barrier.lock().unwrap().is_blocked());
-        assert_eq!(total.as_decimal(), "100.300024".parse::<Decimal>().unwrap());
     }
 
     #[rstest]
@@ -6065,13 +6601,14 @@ mod tests {
         let mut state = state(order, &instrument);
         let (emitter, _) = emitter();
         let fill = report(&source, &instrument, emitter.account_id());
+        state.epoch = Some((1, 2));
         let session = state.session.clone();
-        let ticket = state.ledger.begin_refresh();
         state
             .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)
             .unwrap();
         assert_ne!(state.session, session);
-        assert!(state.ledger.check_refresh(ticket).is_err());
+        assert_eq!(state.epoch, None);
+        assert!(state.reports_admitted);
         assert!(!state.fill_accounted(ClientOrderId::from("client-a"), fill.trade_id));
 
         if cached_close {
@@ -6120,10 +6657,9 @@ mod tests {
         let instrument = instrument();
         let mut state = PrivateState::new();
         state.positions.insert(instrument.id, Decimal::ZERO);
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(ticket, Decimal::from(100_000), HashMap::new())
+            .refresh(Decimal::from(100_000), HashMap::new())
             .unwrap();
         let (emitter, _output) = emitter();
         let original = submitted(&instrument, OrderSide::Buy, "client-a");
@@ -6174,12 +6710,6 @@ mod tests {
             vec![&TradeId::from("completed-fill-0")]
         );
         assert_eq!(state.positions[&instrument.id], Decimal::from(20_002));
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, "87996.789799".parse().unwrap(), HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), "87996.789799".parse().unwrap());
     }
 
     #[rstest]
@@ -6281,8 +6811,94 @@ mod tests {
         };
 
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::fill(
+        "fill_native",
+        "REST recovery does not yet cover received fill identities",
+        true
+    )]
+    #[case::order("order_updated_payload", "REST recovery lacks a notified order", true)]
+    #[case::position("position_notice", "REST recovery lacks a notified position", false)]
+    fn covered_notices_advance_the_window_past_later_notices(
+        #[case] late: &str,
+        #[case] error: &str,
+        #[case] rewinds: bool,
+    ) {
+        let instrument = instrument();
+        let ticker = instrument.id.symbol.as_str();
+        let mut state = PrivateState::new();
+        let messages: Value =
+            serde_json::from_str(include_str!("../../test_data/websocket_messages.json")).unwrap();
+        let mut covered = messages["fill_native"]["msg"].clone();
+        covered["trade_id"] = "covered-fill".into();
+        covered["fill_id"] = "covered-fill".into();
+        covered["market_ticker"] = ticker.into();
+        covered["ts_ms"] = 1_000.into();
+        state.notice_fill(&covered).unwrap();
+
+        let cutoff = state.begin_recovery();
+        let mut notice = messages[late].get("msg").unwrap_or(&messages[late]).clone();
+        notice["market_ticker"] = ticker.into();
+        notice["ticker"] = ticker.into();
+        notice["trade_id"] = "late-fill".into();
+        notice["fill_id"] = "late-fill".into();
+        notice["ts_ms"] = 2_000.into();
+        notice["created_ts_ms"] = 2_000.into();
+        match late {
+            "fill_native" => state.notice_fill(&notice).unwrap(),
+            "order_updated_payload" => state.notice_order(&notice, false).unwrap(),
+            _ => state.notice_position(&notice).unwrap(),
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.fill_id = "covered-fill".into();
+        fill.ticker = ticker.into();
+        let covered_at = timestamp(&fill.created_time).unwrap();
+        let next = UnixNanos::from(u64::MAX - 1000);
+
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: next,
+        };
+
+        let concurrent = RecoveryNotices::default();
+        let incomplete = state
+            .check_notices(&snapshot, &[], &concurrent, u64::MAX)
+            .unwrap_err()
+            .to_string();
+        let covered = state.check_notices(&snapshot, &[], &concurrent, cutoff);
+        state.clear_notices(cutoff);
+        state.advance_recovery(next);
+
+        assert_eq!(incomplete, error);
+        covered.unwrap();
+        assert_eq!(
+            state.start,
+            if rewinds {
+                UnixNanos::from(2_000_000_000)
+            } else {
+                next
+            }
+        );
+        assert!(
+            !state
+                .notices_fills
+                .contains_key(&TradeId::from("covered-fill"))
+        );
+        assert_eq!(state.covered_fills.get(&instrument.id), Some(&covered_at));
+        assert!(state.has_market_notice(instrument.id));
+        assert!(!state.has_market_notice(parse_instrument_id("OTHER-MARKET").unwrap()));
     }
 
     #[rstest]
@@ -6336,7 +6952,7 @@ mod tests {
             ts_init: updated,
         };
 
-        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default());
+        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX);
         if error.is_empty() {
             result.unwrap();
         } else {
@@ -6357,11 +6973,9 @@ mod tests {
             ReservationId::Client(ClientOrderId::from(id.as_str()))
         };
 
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(
-                ticket,
+            .refresh(
                 Decimal::ONE,
                 HashMap::from([(reservation, Decimal::new(1, 1))]),
             )
@@ -6495,13 +7109,6 @@ mod tests {
         assert_eq!(state.start, next);
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
         assert!(state.fill_accounted(original.client_order_id(), fill.trade_id));
-        let expected = Decimal::from_str_exact("99.550024").unwrap();
-        let ticket = state.ledger.begin_refresh();
-        let balance = state
-            .ledger
-            .apply_refresh(ticket, expected, HashMap::new())
-            .unwrap();
-        assert_eq!(balance.total.as_decimal(), expected);
     }
 
     #[rstest]
@@ -6567,7 +7174,7 @@ mod tests {
             ts_init: UnixNanos::from(u64::MAX - 1000),
         };
 
-        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default());
+        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX);
         if evidence == "covered" {
             result.unwrap();
         } else {
@@ -6577,9 +7184,9 @@ mod tests {
             );
         }
 
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
     }
 
@@ -6650,7 +7257,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery lacks a notified position"
@@ -6732,7 +7339,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "private position notification remains malformed"
@@ -6744,7 +7351,7 @@ mod tests {
             .notice(&serde_json::from_value(message.clone()).unwrap(), false)
             .unwrap();
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         message["msg"]["position_fp"] = "-0.37".into();
         state
@@ -6752,16 +7359,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST position does not yet cover notified economics"
         );
         snapshot.positions[0].position_fp = FixedPoint(Decimal::new(-37, 2));
         state
-            .check_notices(&snapshot, &[], &RecoveryNotices::default())
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
-        state.clear_notices();
+        state.clear_notices(u64::MAX);
         assert!(state.recovery_targets().is_empty());
     }
 
@@ -6829,7 +7436,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_notices(&snapshot, &[], &RecoveryNotices::default())
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -6891,10 +7498,9 @@ mod tests {
         let position_qty: Decimal = net.parse().unwrap();
         let mut state = PrivateState::new();
         state.positions.insert(instrument.id, net.parse().unwrap());
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(ticket, Decimal::from(10), HashMap::new())
+            .refresh(Decimal::from(10), HashMap::new())
             .unwrap();
         let state = Arc::new(Mutex::new(state));
         let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -7008,6 +7614,74 @@ mod tests {
     }
 
     #[rstest]
+    fn unknown_cash_does_not_block_submission_or_rejection() {
+        let instrument = instrument();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id("client-a".into())
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600100"))
+            .build();
+        let mut state = PrivateState::new();
+        let (emitter, mut output) = emitter();
+
+        state
+            .submit(&mut order, Decimal::ONE, None, &emitter)
+            .unwrap();
+        state
+            .reject_submission(order.client_order_id(), "rejected", false, &emitter)
+            .unwrap();
+
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Submitted(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Rejected(_))
+        ));
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            state.orders[&order.client_order_id()].order.status(),
+            OrderStatus::Rejected
+        );
+    }
+
+    #[rstest]
+    #[case::recovered(true)]
+    #[case::pending(false)]
+    fn admission_marks_account_state_only_for_a_recovered_session(#[case] recovered: bool) {
+        let instrument = instrument();
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id("client-a".into())
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600100"))
+            .build();
+        let mut state = PrivateState::new();
+        state
+            .ledger
+            .refresh(Decimal::from(10), HashMap::new())
+            .unwrap();
+        state.epoch = recovered.then_some((1, 2));
+        let (emitter, mut output) = emitter();
+
+        state
+            .submit(&mut order, Decimal::ONE, None, &emitter)
+            .unwrap();
+
+        let ExecutionEvent::Account(account) = output.try_recv().unwrap() else {
+            panic!("expected account state");
+        };
+
+        assert_eq!(
+            account.info.map(|info| info["kalshi_session"].clone()),
+            recovered.then(|| Value::String(state.session.clone()))
+        );
+        assert_eq!(account.balances[0].locked.as_decimal(), Decimal::ONE);
+    }
+
+    #[rstest]
     fn immediate_terminal_evidence_precedes_local_submission_and_ack(
         #[values(false, true)] ack_first: bool,
         #[values(TimeInForce::Ioc, TimeInForce::Fok)] tif: TimeInForce,
@@ -7021,10 +7695,9 @@ mod tests {
             .time_in_force(tif)
             .build();
         let mut state = PrivateState::new();
-        let ticket = state.ledger.begin_refresh();
         state
             .ledger
-            .apply_refresh(ticket, Decimal::from(10), HashMap::new())
+            .refresh(Decimal::from(10), HashMap::new())
             .unwrap();
         let (emitter, mut output) = emitter();
         state
@@ -7048,7 +7721,6 @@ mod tests {
                     venue_id,
                     UnixNanos::from(order.ts_last().as_u64() + 1_000_000_000),
                     Decimal::ZERO,
-                    false,
                     &emitter,
                 )
                 .unwrap();
@@ -7068,7 +7740,6 @@ mod tests {
                 venue_id,
                 order.ts_last(),
                 Decimal::ZERO,
-                false,
                 &emitter,
             )
             .unwrap();
@@ -7225,7 +7896,6 @@ mod tests {
                 "venue-a".into(),
                 UnixNanos::from(3),
                 Decimal::ZERO,
-                true,
                 &emitter,
             )
             .unwrap();
@@ -7318,7 +7988,6 @@ mod tests {
                 "venue-a".into(),
                 UnixNanos::from(3),
                 Decimal::ZERO,
-                true,
                 &emitter,
             )
             .unwrap();

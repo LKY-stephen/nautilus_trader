@@ -1,0 +1,4 @@
+# Use only with the loopback listener and trusted local users on the NAS
+services:
+  dashboard:
+    network_mode: host

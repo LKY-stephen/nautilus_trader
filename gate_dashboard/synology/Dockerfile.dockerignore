@@ -1,0 +1,7 @@
+**
+!gate_dashboard/dependencies.txt
+!gate_dashboard/*.py
+!gate_dashboard/static/*.css
+!gate_dashboard/static/*.html
+!gate_dashboard/static/*.js
+!shared_data/*.py

@@ -4,10 +4,13 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import signal
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from html import escape
 from pathlib import Path
 
 import httpx
@@ -15,29 +18,30 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .backtest import WilderRsi
 from .gate import (
     SYMBOLS,
-    UNIVERSE,
     Credentials,
     GateError,
     GateRest,
     GateTestnet,
     current_ms,
-    market_messages,
     number,
-    quote_update,
-    ticker_update,
-    timestamp_ms,
 )
-from .portfolio import UNIVERSES
 from .research_worker import BacktestBusy, ResearchWorker
+from .scenarios import END, SCENARIOS
 from .settings import credentials_for, read_settings
-from .shadow import STOPPING, ShadowRun, ShadowStore, dumps
+from .shadow import STOPPING, ShadowStore, dumps
+from .strategy_imports import PaperSession, StrategyRegistry, upload_name
+from .strategy_uploads import MAX_SCRIPT_BYTES, UploadStore, issue_upload_code
 from .testnet_journal import OrderJournal
 
 STATIC = Path(__file__).with_name("static")
@@ -165,14 +169,7 @@ class Dashboard:
         self.http = http
         self.fee_credentials = None
         self.testnet = None
-        self.rows = {
-            symbol: {"symbol": symbol, "settle": settle.upper()}
-            for settle, symbols in UNIVERSE.items()
-            for symbol in symbols
-        }
-        self.fx = None
         self.node = NodeProcess()
-        self.health = {}
         state_directory = Path(
             os.environ.get("GATE_DASHBOARD_STATE", Path.home() / ".gate-dashboard")
         )
@@ -194,130 +191,23 @@ class Dashboard:
         self.test_node.credentials = credentials
         self.test_node.testnet_user_id = settings["GATE_TEST_USER_ID"]
 
-    async def _poll_futures(self, settle: str) -> None:
-        try:
-            tickers = await self.gate.tickers(settle)
-            for row in tickers:
-                symbol = row.get("contract")
-                if symbol not in UNIVERSE[settle]:
-                    continue
-                market = self.rows[symbol]
-                ts = timestamp_ms(row.get("cur_time"))
-                if not ts:
-                    continue
-                self._update_if_current(market, ticker_update(row), "ticker_at", ts)
-                if current_ms() - market.get("ws_quote_at", 0) > 8000:
-                    quote = quote_update(
-                        *(
-                            row.get(key)
-                            for key in (
-                                "highest_bid",
-                                "lowest_ask",
-                                "highest_size",
-                                "lowest_size",
-                            )
-                        )
-                    )
-                    self._update_if_current(
-                        market, {**quote, "quote_source": "REST ticker"}, "quote_at", ts
-                    )
-            self.health[settle] = "connected"
-        except (GateError, TypeError, ValueError) as exc:
-            self.health[settle] = "unavailable"
-            LOG.warning("Gate %s snapshot unavailable (%s)", settle, exc)
-
-    async def _poll_fx(self) -> None:
-        try:
-            result = await self.gate.conversion()
-            if result:
-                self.fx = {**result, "at": current_ms()}
-        except (GateError, TypeError, ValueError):
-            LOG.warning("Gate USD1 conversion snapshot unavailable")
-
-    async def poll(self) -> None:
-        while True:
-            try:
-                self.reload_credentials()
-            except (OSError, ValueError):
-                LOG.warning("Local Gate credentials could not be reloaded")
-            await asyncio.gather(
-                *(self._poll_futures(settle) for settle in UNIVERSE), self._poll_fx()
-            )
-            await asyncio.sleep(5)
-
-    async def stream_market(self, settle: str, symbols: tuple[str, ...]) -> None:
-        async for channel, row, ts in market_messages(
-            settle,
-            symbols,
-            channels=("futures.book_ticker", "futures.tickers", "futures.trades")
-            if settle == "usdt"
-            else ("futures.book_ticker", "futures.tickers"),
-        ):
-            symbol = row.get("s") or row.get("contract")
-            if symbol not in symbols or not ts:
-                continue
-            market = self.rows[symbol]
-            if channel == "futures.trades":
-                for shadow in self.shadows.values():
-                    if symbol in shadow.signals.symbols and not shadow.closed:
-                        shadow.capture("trade", row)
-                        shadow.on_trade(row)
-            elif channel == "futures.book_ticker":
-                observed = timestamp_ms(row.get("t")) or ts
-                quote = quote_update(*(row.get(key) for key in ("b", "a", "B", "A")))
-                self._update_if_current(
-                    market,
-                    {**quote, "quote_source": "WebSocket", "ws_quote_at": observed},
-                    "quote_at",
-                    observed,
-                )
-            else:
-                self._update_if_current(market, ticker_update(row), "ticker_at", ts)
-
-    def _update_if_current(
-        self, market: dict, values: dict, timestamp_key: str, observed: int
-    ) -> None:
-        if observed >= market.get(timestamp_key, 0):
-            market.update(values, **{timestamp_key: observed})
-            if timestamp_key == "ticker_at":
-                market["received_at"] = current_ms()
-            for shadow in self.shadows.values():
-                if market["symbol"] in shadow.signals.symbols and not shadow.closed:
-                    shadow.capture("market", market.copy())
-
     def snapshot(self) -> dict:
-        now = current_ms()
-        markets = [
-            {
-                **row,
-                "stale": now - row.get("ticker_at", 0) > 15_000,
-                "quote_stale": now - row.get("quote_at", 0) > 15_000,
-            }
-            for row in self.rows.values()
-        ]
-        rows = {row["symbol"]: row for row in markets}
         shadows = {
-            name: json.loads(dumps(run.snapshot()))
+            name: json.loads(
+                dumps(self.shadow_store.configured_snapshot(run.snapshot()))
+            )
             for name, run in self.shadows.items()
         }
         return {
-            "markets": markets,
             "node": self.node.status(),
             "backtest_worker": self.research.status(),
             "test_node": self.test_node.status(),
-            "as_of": now,
-            "fx": self.fx,
-            "basis": [
-                basis_row(asset, rows, self.fx, now) for asset in ("BTC", "ETH", "SOL")
-            ],
+            "as_of": current_ms(),
             "test_configured": self.testnet is not None,
             "testnet_arm_available": True,
             "testnet_history_available": True,
             "fees_configured": self.fee_credentials is not None,
             "shadows": shadows,
-            "shadow": max(
-                shadows.values(), key=lambda run: run["started"], default=None
-            ),
         }
 
 
@@ -353,15 +243,36 @@ def basis_row(asset: str, rows: dict, fx: dict | None, now: int) -> dict:
     return result
 
 
+async def sample_equity(dashboard: Dashboard) -> None:
+    """Record minute marks for dashboards which supply portfolio statistics."""
+    while True:
+        await asyncio.sleep(60)
+        for run in dashboard.shadows.values():
+            if not run.closed:
+                try:
+                    snapshot = run.snapshot()
+                    dashboard.shadow_store.append(
+                        snapshot, "equity", {"equity": snapshot["equity"]}
+                    )
+                except sqlite3.Error:
+                    LOG.exception("Missed equity sample")
+
+
 @asynccontextmanager
 async def lifespan(app):
     async with httpx.AsyncClient(timeout=12, follow_redirects=False) as http:
         dashboard = app.state.dashboard = Dashboard(http)
-        tasks = [asyncio.create_task(dashboard.poll())]
-        tasks.extend(
-            asyncio.create_task(dashboard.stream_market(settle, symbols))
-            for settle, symbols in UNIVERSE.items()
-        )
+        registry = app.state.strategies
+        uploads = UploadStore(dashboard.shadow_store.path.parent)
+        app.state.upload_code = issue_upload_code(uploads.path.parent)
+        for name in registry.attach_uploads(uploads):
+            try:
+                await asyncio.to_thread(registry.activate, name)
+            except Exception:
+                LOG.exception("Uploaded strategy %s did not pass validation", name)
+                # Keep the saved source available for a corrected upload.
+                uploads.set_enabled(name, False)
+        sampler = asyncio.create_task(sample_equity(dashboard))
         try:
             yield
         finally:
@@ -373,13 +284,266 @@ async def lifespan(app):
                     run.stop()
             if dashboard.shadow_tasks:
                 await asyncio.wait(dashboard.shadow_tasks.values(), timeout=15)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            sampler.cancel()
+            await asyncio.gather(sampler, return_exceptions=True)
 
 
 async def index(request: Request):
-    return FileResponse(STATIC / "index.html")
+    registry = request.app.state.strategies
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    options = "".join(
+        f'<option value="{key}">{escape(label)}</option>'
+        for plugin in registry.loaded.values()
+        for key, label in plugin.variants.items()
+    )
+    backtests = "".join(
+        f'<option value="{key}" data-package="{name}">{escape(label)}</option>'
+        for name, plugin in registry.loaded.items()
+        if plugin.backtest
+        for key, label in plugin.variants.items()
+    )
+    scripts = "".join(
+        f'<script defer src="/api/strategies/{name}/view.js"></script>'
+        for name, plugin in registry.loaded.items()
+        if plugin.view
+    )
+    scenarios = "".join(
+        f'<option value="{key}" data-start="{start}" data-end="{END}">{escape(label)}</option>'
+        for key, (label, start) in SCENARIOS.items()
+    )
+    # Version 1 scripts can still attach details to the former model container
+    if scripts:
+        html = html.replace(
+            "<!-- Plugin details -->", '<div id="scalp-model" hidden></div>'
+        )
+    html = html.replace("<!-- Scenarios -->", scenarios)
+    html = html.replace("<!-- Backtest options -->", backtests)
+    html = html.replace("<!-- Strategy options -->", options).replace(
+        "</head>", scripts + "</head>"
+    )
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+
+async def strategy_catalog(request: Request):
+    return JSONResponse(
+        request.app.state.strategies.catalog(), headers={"Cache-Control": "no-store"}
+    )
+
+
+def _strategy_busy(request: Request, name: str) -> bool:
+    plugin = request.app.state.strategies.loaded.get(name)
+    dashboard = getattr(request.app.state, "dashboard", None)
+    if not plugin or not dashboard:
+        return False
+    worker = dashboard.research.status()
+    for key in plugin.variants:
+        session = dashboard.shadows.get(key)
+        task = dashboard.shadow_tasks.get(key)
+        if (
+            worker["strategy"] == key
+            or (session and not session.closed)
+            or (task and not task.done())
+        ):
+            return True
+    return False
+
+
+def _unload_strategy(request: Request, name: str) -> None:
+    """Forget idle sessions after a successful change, keeping their journals intact."""
+    registry = request.app.state.strategies
+    plugin = registry.loaded.pop(name, None)
+    dashboard = getattr(request.app.state, "dashboard", None)
+    if plugin and dashboard:
+        for key in plugin.variants:
+            dashboard.shadows.pop(key, None)
+            dashboard.shadow_tasks.pop(key, None)
+    registry.checked.pop(name, None)
+    registry.errors.pop(name, None)
+
+
+async def _read_script(request: Request) -> str | JSONResponse:
+    if request.headers.get("content-type") != "application/octet-stream":
+        return JSONResponse({"error": "Upload one Python file."}, 415)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_SCRIPT_BYTES:
+            return JSONResponse({"error": "The script exceeds 1 MiB."}, 413)
+        body.extend(chunk)
+    try:
+        source = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return JSONResponse({"error": "Save the Python script as UTF-8."}, 400)
+    return source
+
+
+async def upload_strategy(request: Request):
+    """Require the current operator code for all changes to stored Python source."""
+    if not request.headers.get("origin") or not verify_origin(request):
+        return JSONResponse({"error": "Invalid request origin"}, 403)
+    registry = request.app.state.strategies
+    uploads = registry.uploads
+    if uploads is None:
+        return JSONResponse({"error": "Upload storage is unavailable."}, 503)
+    code = request.headers.get("x-strategy-upload-code", "")
+    if not code.isascii() or not secrets.compare_digest(
+        code, request.app.state.upload_code
+    ):
+        return JSONResponse({"error": "Enter the current dashboard upload code."}, 403)
+
+    action = request.path_params.get("action", "upload")
+    filename = request.query_params.get("filename", "")
+    if action == "delete":
+        name = request.path_params["name"]
+        source = None
+    else:
+        file_id = upload_name(filename)
+        name = request.path_params.get("name", file_id)
+        source = await _read_script(request)
+        if isinstance(source, JSONResponse):
+            return source
+
+    async with request.app.state.import_lock:
+        existing = registry.config.get(name)
+        if action == "upload":
+            replace = request.query_params.get("replace") == "true"
+            if existing and existing.get("upload") != filename:
+                return JSONResponse(
+                    {"error": "A different package uses this name."}, 409
+                )
+            if name in registry.loaded or bool(existing) != replace:
+                return JSONResponse(
+                    {"error": "Use Replace on the saved strategy in the library."}, 409
+                )
+        else:
+            if not existing or "upload" not in existing:
+                return JSONResponse({"error": "Unknown uploaded strategy."}, 404)
+            filename = existing["upload"]
+
+        # Older upload clients could replace an unloaded script without a revision.
+        revision = request.headers.get("if-match")
+        if (
+            existing
+            and (action != "upload" or revision is not None)
+            and revision != f'"{existing["revision"]}"'
+        ):
+            return JSONResponse(
+                {"error": "The saved script changed. Refresh the library."}, 412
+            )
+        if _strategy_busy(request, name):
+            return JSONResponse({"error": "Stop running tests first."}, 409)
+        if action == "delete":
+            try:
+                uploads.delete(name, filename)
+            except sqlite3.Error:
+                LOG.exception("Failed to delete uploaded strategy %s", name)
+                return JSONResponse({"error": "Could not delete the strategy."}, 503)
+            _unload_strategy(request, name)
+            del registry.config[name]
+            return JSONResponse(registry.catalog())
+
+        if source is None or not source.strip() or "\x00" in source:
+            raise ValueError("Choose a nonempty Python source file.")
+        try:
+            plugin = await asyncio.to_thread(registry.validate_upload, name, source)
+        except Exception as exc:
+            LOG.exception("Failed to validate uploaded strategy %s", name)
+            message = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            return JSONResponse({"error": f"Validation failed · {message}"}, 422)
+        # Runs may start while the candidate is validated in a worker thread.
+        if _strategy_busy(request, name):
+            return JSONResponse({"error": "Stop running tests first."}, 409)
+        try:
+            uploads.save(
+                name,
+                filename,
+                source,
+                previous_enabled=name in registry.loaded if existing else None,
+            )
+        except sqlite3.Error:
+            LOG.exception("Failed to save uploaded strategy %s", name)
+            return JSONResponse({"error": "Could not save the strategy."}, 503)
+        _unload_strategy(request, name)
+        registry.register_upload(name, filename)
+        registry.loaded[name] = registry.checked[name] = plugin
+    return JSONResponse(registry.catalog(), 200 if action == "replace" else 201)
+
+
+async def manage_strategy(request: Request):
+    action = request.path_params["action"]
+    if action in ("replace", "delete"):
+        return await upload_strategy(request)
+    if not verify_origin(request):
+        return JSONResponse({"error": "Invalid request origin"}, 403)
+    registry = request.app.state.strategies
+    name = request.path_params["name"]
+    if action not in ("validate", "import", "unload"):
+        return JSONResponse({"error": "Unknown strategy action"}, 404)
+    async with request.app.state.import_lock:
+        if name not in registry.config:
+            return JSONResponse({"error": "Unknown strategy package"}, 404)
+        uploads = registry.uploads if "upload" in registry.config[name] else None
+        if action == "unload":
+            if _strategy_busy(request, name):
+                return JSONResponse(
+                    {"error": "Stop running tests before unloading"}, 409
+                )
+            if uploads:
+                uploads.set_enabled(name, False)
+            _unload_strategy(request, name)
+            return JSONResponse(registry.catalog())
+        try:
+            plugin = await asyncio.to_thread(registry.validate, name)
+        except Exception as exc:
+            LOG.exception("Failed to validate strategy %s", name)
+            message = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            registry.errors[name] = message
+            return JSONResponse({"error": f"Validation failed · {message}"}, 422)
+        # Rechecking an active package must not replace a feed used by another session
+        if action == "import":
+            if uploads:
+                uploads.set_enabled(name, True)
+            registry.loaded.setdefault(name, plugin)
+        registry.checked[name] = plugin
+        registry.errors.pop(name, None)
+    return JSONResponse(registry.catalog())
+
+
+async def strategy_asset(request: Request):
+    plugin = request.app.state.strategies.loaded.get(request.path_params["name"])
+    key = request.path_params["asset"]
+    path = None
+    if plugin:
+        path = plugin.view if key == "view.js" else plugin.reports.get(key)
+    if not path or not path.is_file():
+        return JSONResponse({"error": "Strategy asset unavailable"}, 404)
+    return FileResponse(
+        path,
+        filename=key if key.endswith(".csv") else None,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def strategy_metrics(request: Request):
+    plugin = request.app.state.strategies.loaded.get(request.path_params["name"])
+    dashboard = request.app.state.dashboard
+    kind = request.path_params["kind"]
+    run_id = request.path_params["run_id"]
+    if not plugin or not plugin.metrics or kind not in {"backtest", "shadow"}:
+        return JSONResponse({"error": "Metrics unavailable"}, 404)
+    live = next(
+        (
+            s.snapshot()
+            for s in dashboard.shadows.values()
+            if s.id == run_id and not s.closed
+        ),
+        None,
+    )
+    stats = await asyncio.to_thread(
+        plugin.metrics, dashboard.shadow_store, kind, run_id, live
+    )
+    if stats is None:
+        return JSONResponse({"error": "Unknown run"}, 404)
+    return JSONResponse(json.loads(dumps(stats)), headers={"Cache-Control": "no-store"})
 
 
 async def snapshot(request: Request):
@@ -459,50 +623,52 @@ def requested_symbol(request: Request) -> str:
     return symbol
 
 
-async def history(request: Request):
-    dashboard = request.app.state.dashboard
-    symbol = requested_symbol(request)
-    interval = request.query_params.get("interval", "15m")
-    candles, funding, hourly = await asyncio.gather(
-        dashboard.gate.candles(symbol, interval),
-        dashboard.gate.funding(symbol),
-        dashboard.gate.candles(symbol, "1h")
-        if interval != "1h"
-        else asyncio.sleep(0, result=None),
-    )
-    rsi = WilderRsi()
-    trend = None
-    last = None
-    for bar in candles if hourly is None else hourly:
-        if last is not None and bar["t"] != last + 3600:
-            rsi = WilderRsi()
-        last = bar["t"]
-        if not bar["volume"] or Decimal(bar["volume"]) <= 0:
-            trend = None
-            rsi = WilderRsi()
-        else:
-            trend = rsi.update(Decimal(bar["c"]))
-    return JSONResponse(
-        {
-            "candles": candles,
-            "funding": funding,
-            "trend_rsi": str(trend) if trend is not None else None,
-        }
-    )
+def selected_strategy(request: Request) -> str:
+    values = request.query_params.getlist("strategy")
+    if len(values) != 1 or not values[0]:
+        raise ValueError("Choose one imported strategy")
+    return values[0]
+
+
+def strategy_options(request: Request) -> dict[str, str]:
+    options = {}
+    for name, value in request.query_params.multi_items():
+        if name.startswith("option."):
+            field = name.removeprefix("option.")
+            if not field or field in options:
+                raise ValueError("Missing or duplicate strategy option name")
+            options[field] = value
+    return options
 
 
 async def backtest(request: Request):
     if not verify_origin(request):
         return JSONResponse({"error": "Invalid request origin"}, 403)
     dashboard = request.app.state.dashboard
-    strategy = request.query_params.get("strategy", "scalp")
-    days = int(request.query_params.get("days", "7"))
-    allowed = {2, 7, 14} if strategy == "scalp" else {2, 7, 14, 90}
-    if strategy not in {"scalp", *UNIVERSES} or days not in allowed:
-        raise ValueError("Choose a supported strategy and date window")
+    strategy = selected_strategy(request)
+    registry = request.app.state.strategies
+    package, plugin = registry.for_run(strategy)
+    if not plugin.backtest:
+        raise ValueError("Choose an imported strategy with backtest support")
+    options = plugin.resolve_options(strategy_options(request))
+    params = request.query_params
+    if (
+        any(k in params for k in ("start", "end", "days", "symbol"))
+        or len(params.getlist("scenario")) > 1
+    ):
+        raise ValueError("Choose one historical scenario")
+    period = params.get("scenario", "1y")
+    if period not in SCENARIOS:
+        raise ValueError("Unknown backtest scenario")
     try:
         return JSONResponse(
-            await dashboard.research.run(strategy, requested_symbol(request), days)
+            await dashboard.research.run(
+                strategy,
+                period,
+                root=None if "upload" in registry.config[package] else registry.root,
+                package=package,
+                options=options,
+            )
         )
     except BacktestBusy as exc:
         return JSONResponse({"error": str(exc)}, 409)
@@ -526,7 +692,11 @@ async def backtest_history(request: Request):
             if result
             else JSONResponse({"error": "Unknown backtest"}, 404)
         )
-    return JSONResponse(await asyncio.to_thread(dashboard.shadow_store.backtests))
+    return JSONResponse(
+        await asyncio.to_thread(
+            dashboard.shadow_store.backtests, request.query_params.get("strategy")
+        )
+    )
 
 
 async def fees(request: Request):
@@ -544,7 +714,11 @@ async def fees(request: Request):
 
 async def shadow_runs(request: Request):
     dashboard = request.app.state.dashboard
-    return JSONResponse(dashboard.shadow_store.runs())
+    return JSONResponse(
+        await asyncio.to_thread(
+            dashboard.shadow_store.runs, request.query_params.get("strategy")
+        )
+    )
 
 
 async def shadow_events(request: Request):
@@ -556,38 +730,61 @@ async def shadow_events(request: Request):
     )
 
 
+async def _run_shadow(session: PaperSession, store: ShadowStore) -> None:
+    try:
+        await session.run()
+    except Exception as e:
+        LOG.exception("Shadow session %s failed", session.id)
+        if not session.closed:
+            session.stop()
+        session.state = "failed"
+        store.append(session.snapshot(), "failed", {"reason": type(e).__name__})
+
+
 async def shadow_control(request: Request):
     if not verify_origin(request):
         return JSONResponse({"error": "Invalid request origin"}, 403)
     dashboard = request.app.state.dashboard
     action = request.path_params["action"]
-    strategy = request.query_params.get("strategy", "pairs")
-    if strategy not in UNIVERSES:
-        raise ValueError("Unknown shadow strategy")
+    strategy = selected_strategy(request)
+    registry = request.app.state.strategies
     existing = dashboard.shadows.get(strategy)
+    store = dashboard.shadow_store
     if action == "start":
-        dashboard.reload_credentials()
+        _, plugin = registry.for_run(strategy)
+        options = plugin.resolve_options(strategy_options(request))
+        if options and plugin.create_configured is None:
+            raise ValueError("This strategy has no configurable options")
+        if options and existing and existing.state not in STOPPING:
+            return JSONResponse(
+                {"error": "Stop the current run before changing settings"}, 409
+            )
         if not existing or existing.state in STOPPING:
             prior = dashboard.shadow_tasks.get(strategy)
             if prior and not prior.done():
-                return JSONResponse(
-                    {"error": "The previous capture is still closing"}, 409
-                )
-            existing = dashboard.shadows[strategy] = ShadowRun(
-                strategy,
-                dashboard.rows,
-                dashboard.shadow_store,
-                capture=True,
-            )
+                return JSONResponse({"error": "The previous run is still closing"}, 409)
+            if options and plugin.create_configured:
+                existing = plugin.create_configured(strategy, store, options.copy())
+            else:
+                existing = plugin.create(strategy, store)
+            try:
+                store.record_settings(existing.snapshot(), options)
+            except Exception:
+                existing.stop()
+                raise
+            dashboard.shadows[strategy] = existing
             dashboard.shadow_tasks[strategy] = asyncio.create_task(
-                existing.run(dashboard.gate, dashboard.fee_credentials),
+                _run_shadow(existing, store)
             )
     elif action == "stop":
+        if not registry.owner(strategy):
+            raise ValueError("Choose an imported shadow strategy")
         if existing and existing.state not in STOPPING:
             existing.stop()
     else:
         return JSONResponse({"error": "Unknown shadow action"}, 404)
-    return JSONResponse(json.loads(dumps(existing.snapshot())) if existing else None)
+    snapshot = store.configured_snapshot(existing.snapshot()) if existing else None
+    return JSONResponse(json.loads(dumps(snapshot)))
 
 
 async def test_account(request: Request):
@@ -644,32 +841,55 @@ async def input_error(request: Request, error: ValueError):
     return JSONResponse({"error": str(error)}, 400)
 
 
-app = Starlette(
-    lifespan=lifespan,
-    routes=[
-        Route("/", index),
-        Route("/api/snapshot", snapshot),
-        Route("/api/events", events),
-        Route("/api/history", history),
-        Route("/api/backtest", backtest, methods=["POST"]),
-        Route("/api/backtest/stop", stop_backtest, methods=["POST"]),
-        Route("/api/backtest", backtest_history),
-        Route("/api/backtest/{run_id}", backtest_history),
-        Route("/api/node/{action}", node_action, methods=["POST"]),
-        Route("/api/test-node/smoke", run_testnet_smoke, methods=["POST"]),
-        Route("/api/test-node/{action}", node_action, methods=["POST"]),
-        Route("/api/fees", fees),
-        Route("/api/shadow", shadow_runs),
-        Route("/api/shadow/control/{action}", shadow_control, methods=["POST"]),
-        Route("/api/shadow/{run_id}/events", shadow_events),
-        Route("/api/test-account", test_account),
-        Route("/api/test-history", test_history),
-        Mount("/static", StaticFiles(directory=STATIC)),
-    ],
-    middleware=[
-        Middleware(
-            TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
-        )
-    ],
-    exception_handlers={GateError: gate_error, ValueError: input_error},
-)
+def create_app(
+    strategy_root: Path | None = None, *, validate_all: bool = False
+) -> Starlette:
+    """Register trusted local strategies before accepting any user requests."""
+    registry = StrategyRegistry(strategy_root)
+    for name, options in registry.config.items():
+        if options["enabled"] or validate_all:
+            try:
+                registry.activate(name)
+            except Exception:
+                if validate_all:
+                    raise
+                LOG.exception("Strategy %s did not pass validation", name)
+    app = Starlette(
+        lifespan=lifespan,
+        routes=[
+            Route("/", index),
+            Route("/api/snapshot", snapshot),
+            Route("/api/events", events),
+            Route("/api/backtest", backtest, methods=["POST"]),
+            Route("/api/backtest/stop", stop_backtest, methods=["POST"]),
+            Route("/api/backtest", backtest_history),
+            Route("/api/backtest/{run_id}", backtest_history),
+            Route("/api/node/{action}", node_action, methods=["POST"]),
+            Route("/api/test-node/smoke", run_testnet_smoke, methods=["POST"]),
+            Route("/api/test-node/{action}", node_action, methods=["POST"]),
+            Route("/api/fees", fees),
+            Route("/api/strategies", strategy_catalog),
+            Route("/api/strategies/upload", upload_strategy, methods=["POST"]),
+            Route("/api/strategies/{name}/{action}", manage_strategy, methods=["POST"]),
+            Route("/api/strategies/{name}/stats/{kind}/{run_id}", strategy_metrics),
+            Route("/api/strategies/{name}/{asset}", strategy_asset),
+            Route("/api/shadow", shadow_runs),
+            Route("/api/shadow/control/{action}", shadow_control, methods=["POST"]),
+            Route("/api/shadow/{run_id}/events", shadow_events),
+            Route("/api/test-account", test_account),
+            Route("/api/test-history", test_history),
+            Mount("/static", StaticFiles(directory=STATIC)),
+        ],
+        middleware=[
+            Middleware(
+                TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"]
+            )
+        ],
+        exception_handlers={GateError: gate_error, ValueError: input_error},
+    )
+    app.state.strategies = registry
+    app.state.import_lock = asyncio.Lock()
+    return app
+
+
+app = create_app()

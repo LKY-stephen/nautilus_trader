@@ -1,0 +1,38 @@
+services:
+  dashboard:
+    image: gate-desk:local-1
+    restart: unless-stopped
+    init: true
+    user: "${DESK_UID:?Set DESK_UID}:${DESK_GID:?Set DESK_GID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 3g
+    stop_grace_period: 45s
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+    environment:
+      GATE_DASHBOARD_STATE: /state
+      HOME: /state
+    volumes:
+      - ./market:/app/shared_data/market:ro
+      - ./strategy:/strategy:ro
+      - ./formations:/strategy/strategies/altcoins/artifacts/hourly_rl/shadow
+      - ./state:/state
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request
+          urllib.request.urlopen('http://127.0.0.1:8765/api/snapshot', timeout=5).close()
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

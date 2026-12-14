@@ -375,6 +375,7 @@ def simulate_portfolio(
     curve, decisions = [], []
     pending = None
     close_frame = {}
+    depleted_at = None
     for t in range(start - 3 * DAY, end, STEP):
         frame = {
             symbol: data[symbol][1][t]
@@ -403,7 +404,10 @@ def simulate_portfolio(
         close_frame = frame
         marks.update({symbol: bar.close for symbol, bar in frame.items()})
         pending = signals.close(
-            t + STEP, frame, active=bool(account.open), enabled=t + STEP >= start
+            t + STEP,
+            frame,
+            active=bool(account.open),
+            enabled=t + STEP >= start and depleted_at is None,
         )
         if pending is not None:
             decisions.append(
@@ -419,6 +423,18 @@ def simulate_portfolio(
             )
         if t >= start:
             equity = account.equity(marks)
+            if (
+                equity <= 0
+                and depleted_at is None
+                and account.open.keys() <= frame.keys()
+            ):
+                depleted_at = t + STEP
+                pending = None
+                for symbol in list(account.open):
+                    account.close_leg(
+                        depleted_at, symbol, frame[symbol].close, "Capital exhausted"
+                    )
+                equity = account.balance
             peak = max(peak, equity)
             drawdown = max(drawdown, (peak - equity) / peak)
             if (t + STEP) % HOUR == 0:
@@ -445,6 +461,7 @@ def simulate_portfolio(
     )
     return {
         "strategy": strategy,
+        **({"depleted_at": depleted_at} if depleted_at is not None else {}),
         "symbol": LABELS[strategy],
         "start": start,
         "end": end,

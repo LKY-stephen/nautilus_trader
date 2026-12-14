@@ -1,20 +1,18 @@
 # Gate Trading Desk
 
-Run a local dashboard for Gate USDT and USD1 perpetuals. The market view streams prices, closed
-candles, funding, and one-hour RSI. The basis view compares the BTC, ETH, and SOL USDT and USD1
-contracts after currency conversion. The operations view controls separate Nautilus market-data
-and Gate testnet reconciliation workers.
+The desk opens on **Strategies**. Import and validate trusted local strategies here, then
+choose **Backtest** for a historical scenario or **Shadow** for paper execution on live
+inputs. You can upload a single Python file directly from the browser. Each paper session
+manages its own feeds.
 
-The local implementation streams dashboard snapshots through Server-Sent Events. Gate market
-data arrives over WebSockets. The public node and testnet worker use the v2 `LiveNode`,
-and portfolio backtests verify archived data delivery with `BacktestNode`. Portfolio P&L uses
-the candle model for historical runs and the quote-and-trade matcher for shadow runs. Gate
-testnet order execution uses the native adapter.
+**Node & testnet** controls the separate Nautilus market-data and Gate testnet workers.
+The dashboard sends run status to the browser through Server-Sent Events.
+
+For NAS deployment, see the [Synology setup guide](SYNOLOGY.md).
 
 ## Run locally
 
-From the repository root, install the dependencies in the project's Python environment. The
-dependency file pins the v2 wheel used for the feature tests.
+Run from the repository root. Skip the first command if `python/.venv` already exists.
 
 ```bash
 uv venv --python 3.14 python/.venv
@@ -27,77 +25,234 @@ The server binds to loopback. Use `--port` to choose another port. `GATE_DASHBOA
 the directory for the local SQLite journals and defaults to `~/.gate-dashboard`. Use the same
 directory whenever operating the same dedicated test account to preserve order identity.
 
-## Backtests and shadow runs
+Closing the browser leaves the server running. To stop it, close the dashboard tabs,
+press **Ctrl+C** once in the server terminal and wait for `Application shutdown complete.`
 
-- **RSI scalping.** A 14-period Wilder RSI on closed hourly bars permits longs at 55 or above
-  and shorts at 45 or below. The signal is a five-minute RSI pullback. An adverse move or lost
-  trend biases the position toward an exit, and a range shock pauses new entries. The run starts
-  with 10,000 USDT and caps entry size at 1,000 USDT notional.
-- **BTC–ETH pairs.** Uses a rolling log-price regression and an outlying spread residual to
-  enter opposing legs. The model exits on convergence, an adverse spread, or a time limit.
-- **Cross-sectional momentum.** Ranks four contracts by four-hour return and targets equal
-  USDT exposure long the strongest and short the weakest. Rebalances wait for aligned
-  15-minute bars from all four instruments.
+## Upload a strategy
 
-Historical runs use simulated candle fills, Gate’s published taker schedule, funding settlements,
-mark candles, and a slippage assumption. The portfolio runs also include a higher-slippage case,
-per-contract attribution, an input manifest and output checksum in the JSON export. The 90-day
-window includes a 30-day holdout summary. Candle replays model both sides as taker fills because
-candle lows and highs alone cannot establish maker fills or queue priority.
+**Only use code you trust.** Validation executes Python with the dashboard process's
+permissions, including access to local files and credentials. The checks verify the
+strategy interface and accounting behavior. They do not sandbox Python.
 
-The dashboard runs backtests in a cancellable child process that receives no Gate credentials.
-Portfolio runs archive their Gate inputs under `catalogs/<catalog-id>` in the local state
-directory. A Nautilus `BacktestNode` verifies delivery of the archived bars, marks, and funding
-records. The cash results use the documented candle execution model.
+1. In **Strategies → Import strategy**, choose one self-contained UTF-8 `.py` file up to
+   1 MiB. It must export [`build_strategy()`](#interface-version-1). Use a filename
+   starting with a letter and up to 64 letters, digits, hyphens or underscores before
+   the extension. The server must already have any required dependencies.
+2. Paste the upload code shown in the server terminal at startup. It also lives in
+   `strategy-imports/upload.key` under `GATE_DASHBOARD_STATE` and changes on each
+   restart. Keep this code private.
+3. Select **Validate and import**. On success, choose **Backtest** or **Shadow** beside
+   the variant, configure its parameters and start the run. Backtest requires a
+   [replay function](#support-historical-replay).
 
-New portfolio catalogs also retain the exact candle execution inputs, including decimal prices
-and contract fee parameters. The command below replays a saved catalog offline. Its
-`output_sha256` can be compared with the dashboard export.
+The dashboard saves validated scripts in `strategy-imports/scripts.sqlite3` in its state
+directory. Enabled uploads are checked again on startup.
 
-```bash
-python/.venv/bin/python -m gate_dashboard.portfolio pairs /path/to/catalogs/catalog-id
+### Manage uploaded scripts
+
+In **Strategies**, stop any active backtest or shadow session for the upload before
+making a change. **Replace** and **Delete** both require the current upload code.
+
+- **Replace** opens a file picker. Choose the new script, confirm replacement and select
+  **Validate and replace**. The dashboard keeps the original library filename and
+  activates the new script only after it passes validation. If validation fails, the
+  previous script and its activation state stay intact.
+- **Delete** removes the saved script after you select **Delete permanently**. It leaves
+  backtest reports, shadow journals and cached market data intact. To see earlier runs
+  in the dashboard again, import a strategy with the same variant IDs.
+- **Unload** deactivates the script and keeps it available for later import.
+
+If a different browser tab has replaced the script, refresh the library before continuing.
+
+If you see **Unknown strategy action**, the browser may have loaded new controls while
+the server is still running older Python code. Stop any active tests, close the dashboard
+tabs and restart the server with the same state directory. Reopen the page and use the
+new upload code.
+
+## Optional strategy repository
+
+Use a repository for multi-file packages, custom JavaScript views or report files.
+Uploads cannot replace repository entries.
+
+Place the strategy in `strategies/example.py` in the external repository. The filename
+must match the name in `strategies/dashboard.toml`. A single file requires no
+`__init__.py`. Existing packages with `strategies/example/plugin.py` are also supported.
+Use one layout per name. Allow the file with the following entry.
+
+```toml
+[plugins.example]
+enabled = false
 ```
 
-Use `momentum` for the cross-sectional strategy. The replay checks each archived input checksum
-before regenerating the signals, fills, funding, and P&L. Older catalogs require a fresh backtest
-to save the additional replay inputs.
+Run these commands from the NautilusTrader checkout. Substitute your own trusted repository
+path to load other strategies.
 
-A new backtest charges funding to the position held immediately before the scheduled settlement.
-Catalogs created before this timing correction replay with their original input timestamps.
+```bash
+python/.venv/bin/python -m gate_dashboard --strategy-root ../TestStrategy --validate-strategies
+python/.venv/bin/python -m gate_dashboard --strategy-root ../TestStrategy
+```
 
-A 90-day Gate replay reproduced both saved strategy reports exactly. BTC–ETH pairs closed 620
-legs for −979.19 simulated USDT, including −334.57 USDT in the final 30 days. Cross-sectional
-momentum closed 1,764 legs for −3,510.43 USDT, including −1,131.72 USDT in the final 30 days.
+The first command validates every listed package offline and exits. The second imports
+packages marked `enabled = true` at startup. In **Strategies**, select **Validate** to
+preview a package or **Import** to check and activate it. **Revalidate** checks a loaded
+package without replacing active sessions. **Unload** leaves the manifest unchanged.
+Restart after editing repository code or the manifest.
 
-The pairs and momentum shadow runs use live Gate quotes and trades. A simulated maker order needs
-a public trade through its price. Taker fills use available top-of-book size. The shadow strategy
-checks fee freshness, portfolio equity and hedge deadlines. Run events and position snapshots are
-stored in SQLite and available after reconnect or restart. A restart records an interrupted run.
-Before a rebalance, the matcher checks depth for each closing and opening leg and preserves the
-existing positions when replacement depth is insufficient. If execution stops after one leg has
-filled, the matcher attempts to flatten and keeps entries paused until the exposure is resolved.
-Each run also records public ticks and strategy decisions to bounded, compressed segments under
-`tapes/<run-id>` in the state directory. The [shadow replay module](shadow_replay.py) replays
-recorded decisions through the same quote and trade matcher. A tape with dropped events is
-incomplete and the dashboard reports its gaps.
+## Interface version 1
+
+Export a synchronous `build_strategy()` that returns a
+[`StrategyPlugin`](strategy_imports.py) with `api_version=1`, a display name, a mapping
+of variant IDs to labels, a session factory and an offline check. The
+[unit test fixture](tests/test_strategy_imports.py) shows the minimum registration and
+session lifecycle in `example()` and `ExampleSession`.
+
+- Identifiers start with a lowercase letter and use up to 64 lowercase letters, digits or
+  underscores. Variant IDs must be unique across imported packages.
+- `validate()` runs synchronously without network access. Return `None` on success or raise
+  an exception for invalid data, model parameters or decisions.
+- `create(variant, store)` builds a fresh, flat [paper session](strategy_imports.py) and
+  journals its initial state via `store.append(snapshot, kind, payload)`. The dashboard passes
+  the variant ID and a [ShadowStore](shadow.py). Start public data processing only in the
+  session's asynchronous `run()`. The synchronous `stop()` must work before or during the run,
+  release resources, mark it closed and journal the stopped state.
+- `create_configured(variant, store, options)` builds a session with the selected parameters.
+  Validate relationships between parameters before opening a journal entry. Raise
+  `ValueError` for incompatible settings.
+- `snapshot()` returns the session identity, UTC start in milliseconds, state, reason,
+  symbols, positions, fee rates, equity, net P&L, commission, funding and fill and settlement
+  counts. Use exact values for money. See the [working test session](tests/test_strategy_imports.py)
+  for the field names and lifecycle checks. Each validation uses a temporary SQLite journal.
+- Optional `view`, `reports` and `metrics` expose a JavaScript view, named JSON or CSV files,
+  and per-run statistics. The browser can request only configured package names and declared
+  assets.
+
+### Declare runtime parameters
+
+Pass a dictionary of [StrategyParameter](strategy_imports.py) definitions as `parameters`
+on `StrategyPlugin`. Supply `create_configured` whenever the dictionary has fields.
+Both forms build controls from this declaration. All values and bounds are strings,
+so decimal inputs retain their precision.
+
+```python
+from gate_dashboard.strategy_imports import StrategyParameter
+
+parameters = {
+    "contract": StrategyParameter(
+        label="Contract", kind="choice", choices=("BTC_USDT", "ETH_USDT"), default="BTC_USDT"
+    ),
+    "limit": StrategyParameter(
+        label="Position limit", kind="integer", minimum="1", maximum="10", default="2"
+    ),
+    "size": StrategyParameter(
+        label="Size", kind="decimal", minimum="0.05", maximum="1", step="0.05", default="0.20"
+    ),
+}
+```
+
+Use the same identifier rules as for variants. A `boolean` takes `"true"` or `"false"`.
+A `text` field accepts nonblank strings of up to 256 characters. Numeric values use plain
+decimal notation. Bounds are inclusive. Steps start at the minimum or zero when omitted.
+The server fills omitted keys from defaults and rejects unknown keys and out-of-domain
+values before starting a run. The worker checks the resolved values again. The configured
+factory receives the defaults during offline validation.
+
+Use `parameters={}` for a fixed configuration. Leaving the declaration unset preserves
+the original version 1 custom controls named `option.<key>` on `shadow-form` or `backtest-form`.
+Those plugins must validate their own option strings. Keep secrets out of run settings.
+The dashboard includes settings in request URLs and local run records.
+
+### Support historical replay
+
+Register a synchronous `backtest` function on `StrategyPlugin` to enable Backtest. Plugins
+without it remain available in Shadow. Validation checks that the function accepts one
+[BacktestRequest](strategy_imports.py). The cancellable worker passes the selected `variant`,
+`scenario`, resolved `options`, and UTC epoch seconds `start` (inclusive) and `end` (exclusive).
+It strips Gate environment variables and checks the returned report on each replay.
+
+Start flat, apply commissions, slippage, and funding in the simulator, and close all positions by
+the end of the window. Return a dictionary with the following fields.
+
+- `curve` contains increasing UTC seconds `t` and net equity `c`. Include both exact endpoints
+  and hourly and daily UTC closes for the risk metrics.
+- `trades` contains closed trades with `symbol`, `side`, `reason`, `opened`, `closed`, `fee`,
+  `funding`, and `net`. Use UTC seconds, positive costs, and signed funding. Include two-sided
+  notional `volume` for turnover. Use `Decimal`, decimal strings, or integers for amounts.
+- Optional `taker_rate` and `slippage_rate` are fractions per side. Optional `stress_net` gives
+  the net USDT result of a second simulation at 15 basis points total cost per side.
+
+The worker checks that total trade P&L matches the equity change within 0.00000001 USDT.
+It computes the metrics without charging fees again.
+
+### Read historical inputs
+
+Use `request.history` inside the backtest. The worker opens `history.sqlite3` in the dashboard
+state directory. All strategies and scenarios running against that directory share the same
+public data. The following calls use the scenario window by default.
+
+```python
+symbol = request.options["contract"]
+terms = request.history.contract(symbol)
+bars = request.history.bars(symbol, "15m", start=request.start - 86400)
+settlements = request.history.settlements(symbol)
+```
+
+- `contract` pins the first available Gate contract specification. The snapshot records one
+  set of terms for the study. It does not reconstruct historical fee schedules.
+- `bars` returns a dictionary of [MarketBar](portfolio.py) values by UTC opening second.
+  Intervals are `5m`, `15m`, `1h` and `4h`. The database retains five-minute observations.
+  Aggregation uses complete, aligned intervals with positive traded volume. Zero-volume
+  observations stay cached and are excluded from traded bars.
+- `settlements` maps scheduled UTC seconds to decimal `(rate, mark)` pairs. Missing marks
+  use the close of the preceding 15-minute Gate mark candle. An unresolved mark or
+  missing scheduled rate fails the replay.
+- Both series accept optional `start` and `end` in UTC seconds. Warm-up may precede the
+  scenario. Reads cannot extend beyond its end or include an open candle.
+
+The reader checks SQLite first, fills gaps from the read-only [archive](../shared_data/README.md)
+when available, then requests missing inputs from Gate's public API. Each completed page
+survives cancellation. Missing candles cause an error and remain eligible for retry.
+The report shows the number of inserted database records and public requests made through
+this reader. Older plugins can still use `request.data_root` for frozen research files.
+Direct file reads and a plugin's own network requests bypass the reader.
+
+## Backtests and shadow runs
+
+### Historical scenarios
+
+All windows end at **2026-12-14 00:00 UTC**, exclusive, the cutoff of the archived study.
+The one-year and two-year windows stay fixed for reproducibility.
+
+| Scenario            | ID       | Start (UTC)      |
+| ------------------- | -------- | ---------------- |
+| 1 year              | `1y`     | 2025-12-14 00:00 |
+| 2 years             | `2y`     | 2024-12-14 00:00 |
+| Since BTC ATH       | `record` | 2025-10-06 18:55 |
+| Since BTC cycle low | `cycle`  | 2022-11-21 21:50 |
+| Binance 10/10       | `crash`  | 2025-10-09 21:15 |
+
+The cycle low is the BTC low between the two highs used by the study. The Binance window starts
+24 hours before the October 10 event, matching the previous comparison. Each strategy starts
+at its first eligible signal boundary at or after the selected time.
+
+The P&L chart shows net equity minus starting capital in USDT. The report includes fees,
+funding, net return, drawdown, Sharpe ratio, volatility, APY, turnover, and holding times.
+Risk metrics use UTC daily closes, a 365-day year, and a zero risk-free rate. A dash indicates
+an unavailable metric. Use **Completed runs** to reopen a result or **Download JSON** for the
+curve, settings, and full trade ledger.
+
+### Shadow execution
+
+A variant can have one active session. Stop it before changing its parameters. A second
+variant can run independently. Select **Recorded runs** to inspect an earlier session.
+The equity chart, fees, funding, positions and journal refer to the displayed run.
+The dashboard saves the resolved options with its snapshots, records equity at journal
+events and samples active sessions each minute in `runs.sqlite3`. Older journals retain
+their available samples. Restarting the server marks unfinished sessions as interrupted.
 
 The dashboard and testnet CLI read `gate_dashboard/.env`. Keep the file owner-readable only
-(`chmod 600 gate_dashboard/.env` on Unix). Process environment values override file values. The
-dashboard detects new credentials for account lookups and new workers. In-flight shadow runs retain
-their original fee profile.
-
-Configure `GATE_FEE_KEY` and `GATE_FEE_SECRET` for authenticated maker and
-taker rates. Use a read-only production credentials profile with futures fee access. When a
-required contract lacks current rates, the shadow run records that condition and pauses new entries.
-Shadow funding uses Gate's settled rate, the position immediately before the scheduled boundary,
-and the close of the last 15-minute Gate mark candle as the settlement price estimate. A delayed
-settlement or missing mark pauses new entries and flags the affected leg and portfolio totals until
-the original settlement can be posted once. See the [Gate fee endpoint](https://github.com/gate/gateapi-python/blob/master/docs/FuturesApi.md#get_futures_fee).
-
-The shadow worker refreshes the projected schedule and polls settled history independently.
-It can detect a published settlement that arrives before the previous forecast. If an earlier
-settlement remains unresolved while the strategy held exposure, the worker keeps entries paused.
-See the [Gate contract fields](https://github.com/gate/gateapi-python/blob/master/docs/Contract.md).
+(`chmod 600 gate_dashboard/.env` on Unix). Process environment values override file values.
+`GATE_FEE_KEY` and `GATE_FEE_SECRET` configure the optional account fee lookup. Use a
+read-only profile. Each imported strategy defines its own execution and cost model.
 
 ## Gate testnet
 
@@ -133,7 +288,7 @@ python/.venv/bin/python -m gate_dashboard.testnet_node \
 ```
 
 The testnet adapter uses a fixed testnet order origin. The public and shadow modes cannot submit
-orders. The stablecoin basis monitor is read-only.
+orders.
 
 ## Native sandbox check
 
@@ -145,40 +300,12 @@ no credentials, and verifies the local cache ends with zero open orders and posi
 python/.venv/bin/python -m gate_dashboard.sandbox_smoke
 ```
 
-The dashboard's paired and momentum shadow runs use their quote-and-trade matcher and Gate
-fee and funding ledger. The sandbox check verifies the native execution path with zero simulated
-fees.
-
 ## Verify the implementation
 
 ```bash
 bash scripts/strip-adapter-env.bash python/.venv/bin/python -m unittest discover -s gate_dashboard/tests
 ```
 
-Fixtures exercise the native order lifecycle, timeout recovery, contract-specific cost accounting,
-and the RSI and portfolio signal rules. Authenticated Gate testnet validation covered BTC and ETH
-submit, cancel, IOC fill, and reduce-only exits. A separate authenticated WebSocket reconnect
-reconciled a working BTC order, then REST confirmed that no orders or positions remained.
-A separate BTC and ETH lifecycle on the current worker received authenticated order, fill,
-position, and balance notifications. The 24-hour shadow acceptance still requires sustained
-observation with the live fee profile.
-
-With both shadow runs active, five simultaneous dashboard tabs received updates for four Gate
-USDT contracts over 30 minutes. The highest per-tab p95 from server receipt to browser DOM
-update was 480 ms, with no page errors. A forced browser disconnect restored the active shadow
-run and its recorded fills on reconnect.
-
-### RSI scalping baseline
-
-Each contract was tested independently on Gate history from November 29 at 11:00 UTC through
-December 13, 2026 at 11:00 UTC. Each run started with 10,000 simulated USDT. Net P&L includes
-the published taker rate, funding, and assumed slippage.
-
-| Contract | Closed trades | Net P&L (USDT) | Max drawdown |
-| --- | ---: | ---: | ---: |
-| BTC_USDT | 90 | −198.44 | 1.98% |
-| ETH_USDT | 70 | −141.10 | 1.41% |
-| SOL_USDT | 86 | −135.46 | 1.35% |
-| XRP_USDT | 92 | −156.81 | 1.57% |
-
-[Platform proposal](../GATE_TRADING_PLATFORM_PROPOSAL.md)
+The suite includes the [test-only strategy](tests/test_strategy_imports.py), offline import
+and parameter validation, market-history gap filling, replay accounting, journal recovery
+and native execution fixtures.

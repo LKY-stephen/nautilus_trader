@@ -9,183 +9,235 @@
   </head>
   <body>
     <aside class="sidebar">
-      <a class="brand" href="#markets"
-        ><span class="brand-mark" aria-hidden="true">▰</span
-        ><span>Trading Desk<small>NAUTILUS WORKSPACE</small></span></a
-      >
+      <a class="brand" href="#strategies">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path
+              d="M2 17 7 7h5l-5 10Zm9 0 5-10h6l-5 10Z"
+              fill="currentColor"
+            />
+          </svg>
+        </span>
+        <span>Trading Desk<small>NAUTILUS WORKSPACE</small></span>
+      </a>
       <nav aria-label="Workspace">
         <p>WORKSPACE</p>
-        <a href="#markets" data-view="markets"
-          ><span aria-hidden="true">◫</span> Markets</a
-        >
-        <a href="#research" data-view="research"
-          ><span aria-hidden="true">⌁</span> Backtest</a
-        >
-        <a href="#shadow" data-view="shadow"
-          ><span aria-hidden="true">◈</span> Shadow</a
-        >
-        <a href="#basis" data-view="basis"
-          ><span aria-hidden="true">⇆</span> Stablecoin basis</a
-        >
-        <a href="#connection" data-view="connection"
-          ><span aria-hidden="true">◉</span> Node &amp; testnet</a
-        >
+        <a href="#strategies" data-view="strategies">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5" />
+          </svg>
+          Strategies
+        </a>
+        <a href="#research" data-view="research">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 3v17h17M7 14l4-5 4 3 6-8" />
+          </svg>
+          Backtest
+        </a>
+        <a href="#shadow" data-view="shadow">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M2 12h5l3-8 4 16 3-8h5" />
+          </svg>
+          Shadow
+        </a>
+        <a href="#connection" data-view="connection">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="6" cy="12" r="3" />
+            <circle cx="18" cy="6" r="3" />
+            <circle cx="18" cy="18" r="3" />
+            <path d="m9 11 6-4m-6 6 6 4" />
+          </svg>
+          Node &amp; testnet
+        </a>
       </nav>
       <div class="sidebar-foot">
         <i class="dot" id="rail-dot"></i>
         <div>
-          <strong id="rail-state">Connecting</strong
-          ><small>Gate public feed</small>
+          <strong id="rail-state">No active tests</strong
+          ><small>Shadow sessions</small>
         </div>
       </div>
     </aside>
     <div class="workspace">
       <header class="topbar">
         <div>
-          Workspace <span>/</span> <strong id="breadcrumb">Markets</strong>
+          Workspace <span>/</span> <strong id="breadcrumb">Strategies</strong>
         </div>
         <div class="top-state">
-          <i class="dot" id="top-dot"></i
-          ><span id="top-state" role="status">Connecting to Gate</span>
+          <i class="dot" id="top-dot"></i>
+          <span id="top-state" role="status">Connecting</span>
         </div>
       </header>
       <main>
-        <section id="markets" class="view">
+        <section id="strategies" class="view">
           <div class="page-header">
             <div>
-              <div class="eyebrow">GATE PERPETUALS</div>
-              <h1>Market overview</h1>
-              <p>
-                Live prices, funding rates, and stablecoin settlement markets.
-              </p>
+              <div class="eyebrow">STRATEGY MANAGEMENT</div>
+              <h1>Strategies</h1>
+              <p>Import a strategy and choose a variant to test.</p>
             </div>
-            <a class="button secondary" href="#connection"
-              >Manage node <span aria-hidden="true">↗</span></a
-            >
+            <button class="button primary" id="open-import">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6" />
+              </svg>
+              Import strategy
+            </button>
           </div>
-          <div
-            class="market-cards"
-            id="market-cards"
-            aria-label="USDT market watch"
-          ></div>
-          <div class="market-layout">
-            <article class="panel chart-panel">
-              <header class="panel-header">
-                <div>
-                  <h2 id="market-title">BTC / USDT</h2>
-                  <p>Perpetual · Gate <span id="market-change"></span></p>
-                </div>
-                <div class="segments" id="periods" aria-label="Candle interval">
-                  <button data-period="5m">5m</button
-                  ><button data-period="15m" class="active" aria-pressed="true">
-                    15m</button
-                  ><button data-period="1h">1h</button
-                  ><button data-period="4h">4h</button>
-                </div>
-              </header>
-              <div class="chart-summary">
-                <strong id="market-price">—</strong
-                ><span id="chart-time">Waiting for market data</span>
-              </div>
-              <div class="plot">
-                <canvas
-                  id="market-chart"
-                  aria-label="Historical Gate price chart"
-                  role="img"
-                ></canvas>
-                <div class="plot-message" id="chart-message" role="status">
-                  Loading Gate candles…
-                </div>
-              </div>
-            </article>
-            <article class="panel detail-panel">
-              <header class="panel-header">
-                <div>
-                  <h2>Contract details</h2>
-                  <p id="details-symbol">BTC_USDT</p>
-                </div>
-              </header>
-              <dl class="detail-list" id="contract-details"></dl>
-              <div class="panel-subtitle">SETTLED FUNDING</div>
-              <div id="funding-list" class="funding-list">
-                Loading funding history…
-              </div>
-            </article>
-          </div>
-          <article class="panel table-panel">
+          <article class="panel library">
             <header class="panel-header">
-              <div>
-                <h2>Perpetual markets</h2>
-                <p>Gate contracts tracked by this workspace</p>
-              </div>
-              <span id="market-count" class="tag">7 contracts</span>
+              <h2>Strategy library</h2>
+              <span id="strategy-count" class="tag">Loading…</span>
             </header>
-            <div class="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Contract</th>
-                    <th>Last price</th>
-                    <th>24h change</th>
-                    <th>Mark</th>
-                    <th>Funding rate</th>
-                    <th>Feed</th>
-                  </tr>
-                </thead>
-                <tbody id="market-table"></tbody>
-              </table>
+            <div id="strategy-list"></div>
+            <div id="empty-library" class="empty" hidden>
+              <svg viewBox="0 0 48 48" aria-hidden="true">
+                <path
+                  d="m24 5 20 10-20 10L4 15Zm-20 18 20 10 20-10M4 31l20 10 20-10"
+                />
+              </svg>
+              <h2>Your strategy library is empty</h2>
+              <p>Upload a Python script to validate it and start testing.</p>
+              <button class="button secondary" id="first-upload">
+                Upload a script
+              </button>
             </div>
           </article>
+          <p id="strategy-validation" role="status"></p>
+          <dialog id="strategy-imports" aria-labelledby="import-title">
+            <header class="panel-header">
+              <h2 id="import-title">Import strategy</h2>
+              <button
+                class="button secondary"
+                id="close-import"
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </header>
+            <p id="upload-target" hidden></p>
+            <p id="upload-warning">
+              Only import code you trust. Validation runs Python with the
+              dashboard server's permissions.
+            </p>
+            <form id="strategy-upload-form">
+              <label id="script-picker" for="strategy-file"
+                >Python strategy
+                <input
+                  id="strategy-file"
+                  type="file"
+                  accept=".py"
+                  required
+                  aria-describedby="script-hint"
+                />
+                <small id="script-hint"
+                  >One UTF-8 .py file with build_strategy() · Up to 1 MiB</small
+                >
+              </label>
+              <label for="upload-code"
+                >Upload code
+                <input
+                  id="upload-code"
+                  type="password"
+                  required
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Paste the code from the server terminal"
+                  aria-describedby="code-hint"
+                />
+                <small id="code-hint"
+                  >Also available in <code>strategy-imports/upload.key</code> in
+                  the dashboard state directory. The code changes on
+                  restart.</small
+                >
+              </label>
+              <label id="replace-upload" hidden>
+                <input id="confirm-replace" type="checkbox" />
+                Replace the saved script after validation
+              </label>
+              <div class="upload-actions">
+                <button
+                  type="button"
+                  class="button secondary"
+                  id="cancel-upload"
+                  hidden
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  class="button primary"
+                  id="strategy-upload"
+                >
+                  Validate and import
+                </button>
+              </div>
+            </form>
+            <p id="import-status" role="status"></p>
+            <form id="strategy-import-form" hidden>
+              <label
+                >Or choose a saved strategy<select
+                  id="strategy-package"
+                  required
+                ></select
+              ></label>
+              <button
+                type="submit"
+                class="button secondary"
+                id="strategy-import"
+              >
+                Import selected strategy
+              </button>
+            </form>
+          </dialog>
         </section>
         <section id="research" class="view" hidden>
           <div class="page-header">
             <div>
-              <div class="eyebrow">STRATEGY RESEARCH</div>
-              <h1>Strategy backtest</h1>
+              <div class="eyebrow">HISTORICAL SIMULATION</div>
+              <h1>Backtest</h1>
               <p>
-                Replay Gate candles with trade, cost, and signal attribution.
+                Replay a scenario using local history. Missing data is saved for
+                future runs.
               </p>
             </div>
+            <a class="button secondary" href="#strategies">Manage strategies</a>
           </div>
-          <article class="panel setup">
-            <div>
-              <h2>Run configuration</h2>
-              <p>Gate historical candles · USDT-settled perpetuals</p>
-            </div>
+          <article class="panel setup run-setup">
             <form id="backtest-form">
               <label
-                >Strategy<select id="research-strategy">
-                  <option value="scalp">RSI scalping</option>
-                  <option value="pairs">BTC–ETH pairs</option>
-                  <option value="momentum">Cross-sectional momentum</option>
+                >Strategy<select id="research-strategy" required>
+                  <option value="">Select a strategy</option>
+                  <!-- Backtest options -->
                 </select></label
               >
               <label
-                >Contract<select id="research-symbol">
-                  <option>BTC_USDT</option>
-                  <option>ETH_USDT</option>
-                  <option>SOL_USDT</option>
-                  <option>XRP_USDT</option>
+                >Scenario<select id="research-scenario">
+                  <!-- Scenarios -->
                 </select></label
-              ><label
-                >Lookback<select id="research-days">
-                  <option value="2">2 days</option>
-                  <option value="7" selected>7 days</option>
-                  <option value="14">14 days</option>
-                  <option value="90" hidden>90 days</option>
-                </select></label
-              ><button class="button primary" id="run-backtest" type="submit">
-                Run backtest
-              </button>
-              <button
-                class="button secondary"
-                id="stop-backtest"
-                type="button"
-                disabled
               >
-                Stop
-              </button>
+              <fieldset id="research-parameters" class="parameters" hidden>
+                <legend>Parameters</legend>
+              </fieldset>
+              <div class="actions">
+                <button
+                  class="button primary"
+                  id="run-backtest"
+                  type="submit"
+                  disabled
+                >
+                  Run backtest
+                </button>
+                <button
+                  class="button secondary"
+                  id="stop-backtest"
+                  type="button"
+                  disabled
+                >
+                  Stop
+                </button>
+              </div>
             </form>
+            <p id="research-window"></p>
           </article>
           <div class="panel setup">
             <label
@@ -195,15 +247,15 @@
             >
           </div>
           <div id="research-status" role="status" class="callout">
-            Select a contract and run a backtest to see simulated results.
+            Choose a strategy and a scenario, then run the backtest.
           </div>
           <div id="research-results" hidden>
-            <div class="market-cards" id="result-cards"></div>
-            <div class="market-layout">
+            <div class="metrics" id="result-cards"></div>
+            <div class="result-layout">
               <article class="panel chart-panel">
                 <header class="panel-header">
                   <div>
-                    <h2>Equity curve</h2>
+                    <h2 id="curve-title">Cumulative net P&amp;L</h2>
                     <p>After simulated execution costs and settled funding</p>
                   </div>
                 </header>
@@ -211,36 +263,43 @@
                   <canvas
                     id="equity-chart"
                     role="img"
-                    aria-label="Backtest equity curve"
+                    aria-label="Cumulative net P&amp;L in USDT"
                   ></canvas>
                 </div>
               </article>
               <article class="panel detail-panel">
                 <header class="panel-header">
                   <div>
-                    <h2 id="research-detail-title">Trend protection</h2>
-                    <p id="research-detail-subtitle">Closed one-hour candles</p>
+                    <h2 id="research-detail-title">Run configuration</h2>
+                    <p id="research-detail-subtitle"></p>
                   </div>
                 </header>
                 <div id="trend-details" class="trend-details"></div>
-                <div class="plot trend-plot">
-                  <canvas
-                    id="rsi-chart"
-                    role="img"
-                    aria-label="One-hour RSI, with directional thresholds"
-                  ></canvas>
-                </div>
+              </article>
+            </div>
+            <div id="performance" hidden>
+              <article class="panel">
+                <h2>Return and risk</h2>
+                <dl class="detail-list" id="risk-metrics"></dl>
+              </article>
+              <article class="panel">
+                <h2>Trading activity</h2>
+                <dl class="detail-list" id="activity-metrics"></dl>
+              </article>
+              <article class="panel">
+                <h2>Account and costs</h2>
+                <dl class="detail-list" id="cost-metrics"></dl>
               </article>
             </div>
             <article class="panel table-panel">
               <header class="panel-header">
                 <div>
                   <h2>Trade history</h2>
-                  <button class="button secondary" id="download-backtest">
-                    Download JSON
-                  </button>
-                  <p>Simulated fills · USD Tether settlement</p>
+                  <p id="trade-count">Simulated fills · USDT settlement</p>
                 </div>
+                <button class="button secondary" id="download-backtest">
+                  Download JSON
+                </button>
               </header>
               <div class="table-scroll">
                 <table>
@@ -258,150 +317,133 @@
                   <tbody id="trade-table"></tbody>
                 </table>
               </div>
+              <button class="button secondary" id="more-trades" hidden>
+                Show more trades
+              </button>
             </article>
           </div>
-          <article class="panel model" id="scalp-model">
-            <h2>Execution model</h2>
-            <p>
-              Signals enter at the next candle open. The model uses a 0.30%
-              stop, 0.45% target and 30-minute time limit. If a candle hits the
-              stop and target, the stop takes priority. A shock or lost trend
-              bias exits at the next open, and entry gaps over 0.30% block new
-              positions. Gate’s published taker fee, historical settlement
-              rates, and two basis points of adverse slippage per fill are
-              included. Candle data cannot show queue position or guarantee a
-              stop price.
-            </p>
-          </article>
+          <!-- Plugin details -->
         </section>
         <section id="shadow" class="view" hidden>
           <div class="page-header">
             <div>
-              <div class="eyebrow">SIMULATED EXECUTION</div>
-              <h1>Shadow runs</h1>
-              <p>
-                Apply strategies to live Gate data and review simulated fills,
-                account fees, and funding.
-              </p>
+              <div class="eyebrow">PAPER EXECUTION</div>
+              <h1>Shadow tests</h1>
+              <p>Run a strategy on live inputs with simulated fills.</p>
             </div>
+            <a class="button secondary" href="#strategies">Manage strategies</a>
           </div>
-          <article class="panel setup">
-            <div>
-              <h2>Run configuration</h2>
-              <p>Gate public WebSocket · simulation</p>
-            </div>
+          <article class="panel setup run-setup">
             <form id="shadow-form">
               <label
-                >Strategy<select id="shadow-strategy">
-                  <option value="pairs">BTC–ETH pairs</option>
-                  <option value="momentum">Cross-sectional momentum</option>
+                >Strategy<select id="shadow-strategy" required>
+                  <option value="">Select a strategy</option>
+                  <!-- Strategy options -->
                 </select></label
-              ><button class="button primary" id="shadow-start" type="submit">
-                Start shadow
-              </button>
-              <button
-                class="button secondary"
-                id="shadow-stop"
-                type="button"
-                disabled
               >
-                Stop
-              </button>
+              <label id="shadow-history" hidden
+                >Recorded runs
+                <select id="shadow-runs">
+                  <option value="">Current run</option>
+                </select>
+              </label>
+              <fieldset id="shadow-parameters" class="parameters" hidden>
+                <legend>Parameters</legend>
+              </fieldset>
+              <div class="actions">
+                <button
+                  class="button primary"
+                  id="shadow-start"
+                  type="submit"
+                  disabled
+                >
+                  Start shadow
+                </button>
+                <button
+                  class="button secondary"
+                  id="shadow-stop"
+                  type="button"
+                  disabled
+                >
+                  Stop
+                </button>
+              </div>
             </form>
           </article>
-          <div class="callout" id="shadow-status" role="status">
-            Start a shadow run or inspect a recorded run below.
+          <div class="callout" id="shadow-status" role="status"></div>
+          <div id="shadow-results" hidden>
+            <div class="metrics" id="shadow-metrics"></div>
+            <div class="result-layout">
+              <article class="panel">
+                <header class="panel-header">
+                  <div>
+                    <h2>Shadow equity · USDT</h2>
+                    <p id="shadow-period"></p>
+                  </div>
+                </header>
+                <div class="plot">
+                  <canvas
+                    id="shadow-chart"
+                    role="img"
+                    aria-label="Shadow equity in USDT"
+                  ></canvas>
+                  <div class="plot-message" id="shadow-chart-message">
+                    Waiting for equity samples…
+                  </div>
+                </div>
+              </article>
+              <article class="panel">
+                <header class="panel-header"><h2>Run configuration</h2></header>
+                <dl class="detail-list" id="shadow-settings"></dl>
+              </article>
+            </div>
+            <article class="panel table-panel">
+              <header class="panel-header">
+                <div>
+                  <h2>Positions and costs</h2>
+                  <p>Signed base exposure · USDT costs</p>
+                </div>
+              </header>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Contract</th>
+                      <th>Direction</th>
+                      <th>Quantity</th>
+                      <th>Maker / taker</th>
+                      <th>Commission</th>
+                      <th>Funding</th>
+                      <th>Net P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody id="shadow-positions"></tbody>
+                </table>
+              </div>
+            </article>
+            <article class="panel table-panel model">
+              <header class="panel-header">
+                <div>
+                  <h2>Run journal</h2>
+                  <p>
+                    Strategy signals, simulated fills, and funding settlements
+                  </p>
+                </div>
+              </header>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Event</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody id="shadow-journal"></tbody>
+                </table>
+              </div>
+            </article>
           </div>
-          <div class="market-cards" id="shadow-metrics"></div>
-          <article class="panel table-panel">
-            <header class="panel-header">
-              <div>
-                <h2>Positions and costs</h2>
-                <p>Signed base exposure · USDT costs</p>
-              </div>
-            </header>
-            <div class="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Contract</th>
-                    <th>Direction</th>
-                    <th>Quantity</th>
-                    <th>Maker / taker</th>
-                    <th>Commission</th>
-                    <th>Funding</th>
-                    <th>Net P&amp;L</th>
-                  </tr>
-                </thead>
-                <tbody id="shadow-positions"></tbody>
-              </table>
-            </div>
-          </article>
-          <article class="panel table-panel model">
-            <header class="panel-header">
-              <div>
-                <h2>Run journal</h2>
-                <p>
-                  Strategy signals, simulated fills, and funding settlements
-                </p>
-              </div>
-              <label
-                >Run<select id="shadow-runs">
-                  <option value="">Current run</option>
-                </select></label
-              >
-            </header>
-            <div class="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Event</th>
-                    <th>Details</th>
-                  </tr>
-                </thead>
-                <tbody id="shadow-journal"></tbody>
-              </table>
-            </div>
-          </article>
-        </section>
-        <section id="basis" class="view" hidden>
-          <div class="page-header">
-            <div>
-              <div class="eyebrow">MARKET RESEARCH</div>
-              <h1>Stablecoin basis</h1>
-              <p>
-                Compare the same underlying across Gate’s USDT and USD1
-                perpetuals.
-              </p>
-            </div>
-          </div>
-          <article class="panel table-panel">
-            <header class="panel-header">
-              <div>
-                <h2>Cross-settlement spreads</h2>
-                <p>USD1 prices converted using Gate’s USD1/USDT spot market</p>
-              </div>
-              <span class="tag" id="fx-label">USD1 / USDT —</span>
-            </header>
-            <div class="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Underlying</th>
-                    <th>Last trade gap</th>
-                    <th>Sell USD1 leg</th>
-                    <th>Buy USD1 leg</th>
-                  </tr>
-                </thead>
-                <tbody id="basis-table"></tbody>
-              </table>
-            </div>
-            <div class="footnote">
-              Entry quote gaps are shown before fees, funding, and exit costs.
-              Sides require recent, aligned quotes.
-            </div>
-          </article>
         </section>
         <section id="connection" class="view" hidden>
           <div class="page-header">
@@ -436,7 +478,10 @@
             <article class="panel setup connection-card">
               <div>
                 <h2>Gate test account</h2>
-              <p>Balances, open orders, and positions refresh while the test node is active.</p>
+                <p>
+                  Balances, open orders, and positions refresh while the test
+                  node is active.
+                </p>
               </div>
               <div id="account-details" class="callout" role="status">
                 Loading testnet status…

@@ -22,7 +22,6 @@ use gate_manager::venue::{self, NS};
 use nautilus_backtest::engine::BacktestEngine;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    accounts::Account,
     data::{Bar, Data, FundingRateUpdate, MarkPriceUpdate},
     enums::OrderSide,
     instruments::CryptoPerpetual,
@@ -33,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::strategy::Pullback;
 
-pub(crate) const STEP: u64 = 300;
+pub(crate) use gate_manager::RSI_STEP as STEP;
 
 #[derive(Debug, Default)]
 pub(crate) struct Trace {
@@ -88,7 +87,7 @@ impl Replay {
             start < end && clock < start * NS && start.is_multiple_of(STEP),
             "Invalid replay window or missing warm-up"
         );
-        let mut engine = venue::engine(&[(&instrument, fee)])?;
+        let mut engine = venue::engine(&[(&instrument, fee)], Decimal::from(venue::CAPITAL))?;
         let trace = Rc::new(RefCell::new(Trace::default()));
         engine.add_strategy(Pullback::new(
             instrument.clone(),
@@ -186,52 +185,25 @@ fn report(
     if let Some(reason) = &trace.failure {
         anyhow::bail!("Order failed: {reason}");
     }
-    let cache = engine.kernel_mut().cache();
-    let cache = cache.borrow();
-    ensure!(
-        cache.positions_open_count(None, None, None, None, None) == 0
-            && cache.orders_open_count(None, None, None, None, None) == 0
-            && cache.orders_inflight_count(None, None, None, None, None) == 0,
-        "Incomplete run with outstanding risk"
-    );
-    let balance = cache
-        .account_for_venue(&instrument.id.venue)
-        .context("Missing Gate account")?
-        .balance_total(Some(instrument.settlement_currency))
-        .context("Missing USDT balance")?
-        .as_decimal();
-    let mut positions = cache.position_snapshots(None, None);
-    for p in cache.positions_closed(None, None, None, None, None) {
-        positions.push((*p).clone());
-    }
-    positions.sort_by_key(|p| p.ts_opened);
+    let (balance, positions) =
+        venue::final_account(engine, instrument, Decimal::from(venue::CAPITAL))?;
     let mut trades = vec![];
     let mut snapshots = BTreeMap::new();
-    let mut realized = Decimal::ZERO;
     let symbol = instrument.raw_symbol.to_string();
     for position in positions {
         let opened = position.ts_opened.as_u64() / NS;
         let closed = position.ts_closed.context("Position not closed")?.as_u64() / NS;
         let long = position.entry == OrderSide::Buy;
-        let net = position
-            .realized_pnl
-            .context("Missing realized P&L")?
-            .as_decimal();
         let quantity = position.peak_qty.as_decimal() * position.multiplier.as_decimal();
         let price = position.avg_px_open;
         let reason = trace
             .exits
             .get(&position.ts_opened)
             .context("Missing exit decision")?;
-        realized += net;
         trades.push(venue::trade(&position, &symbol, reason)?);
         snapshots.insert(opened, json!([{"symbol":symbol,"quantity":if long {quantity.to_string()} else {(-quantity).to_string()},"price":price.to_string()}]));
         snapshots.insert(closed, json!([]));
     }
-    ensure!(
-        realized == balance - Decimal::from(10000),
-        "Venue balance and positions disagree"
-    );
     ensure!(
         trace.curve.first().is_some_and(|row| row["t"] == start)
             && trace

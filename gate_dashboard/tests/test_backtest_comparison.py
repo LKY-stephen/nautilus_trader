@@ -17,7 +17,7 @@ import httpx
 from gate_dashboard.allocation_replay import backtest_plugin
 from gate_dashboard.backtest_worker import _report
 from gate_dashboard.basket_replay import replay_with_positions
-from gate_dashboard.portfolio import DAY
+from gate_dashboard.execution import DAY
 from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import MARKET
 from gate_dashboard.service import create_app

@@ -39,7 +39,29 @@ directory whenever operating the same dedicated test account to preserve order i
 Closing the browser leaves the server running. To stop it, close the dashboard tabs,
 press **Ctrl+C** once in the server terminal and wait for `Application shutdown complete.`
 
+### Separate strategies from account credentials
+
+To split the services, use separate OS accounts or containers, separate state directories
+and distinct loopback ports. Keep the existing account journal with the accounts service.
+Keep the strategy sources and research journals with the research service.
+
+- Launch `python/.venv/bin/python -m gate_dashboard --research-only --strategy-root ../TestStrategy`
+  in the research environment. The launcher strips Gate credentials and preserves
+  `GATE_DASHBOARD_STATE`. Startup refuses access to a readable dashboard `.env` file.
+  Keep other credentials and account files out of that environment as well.
+- Launch `python/.venv/bin/python -m gate_dashboard --accounts-only --port 8766` in the
+  account environment. This mode skips strategy registration, uploads and Shadow recovery.
+  The usual testnet limits and explicit confirmation still apply.
+
+The default combined mode continues to run trusted plugins in the service process.
+The two switches do not sandbox Python or isolate other files accessible to the OS user.
+
 ## Native research
+
+See [Using the Rust target executor from TestStrategy](TESTSTRATEGY.md) for the mixed
+and research-only installations, replacement imports and offline replay checks. A
+version 2 [target plugin](examples/target_weights.py) supplies decisions and data.
+Rust runs the venue.
 
 If you already use a strategy repository such as `../TestStrategy`, keep your current
 `--strategy-root`. In **Strategies → Import strategy**, upload [gate_rsi.py](strategies/gate_rsi.py)
@@ -66,12 +88,16 @@ Both paths use the Rust `BacktestEngine`, simulated exchange, risk engine and po
 The synthetic book offers the instrument's maximum order size on each side. Each quote
 rounds the configured half-spread outward to a full tick. The default is 2 basis points
 per side. The independent stress run uses 15 basis points per side. Both pay the instrument's
-taker fee and settle funding against boundary marks. The chart uses hourly portfolio equity
-and the final account balance. Historical execution uses synthetic liquidity and has no
-live trading capability.
+taker fee and settle funding against boundary marks. Drawdown uses every completed candle.
+The chart uses hourly portfolio equity and the final account balance. Saved portfolio
+replays restore the requested start, first eligible open and configured half-spread.
+Read archived bar and funding counts from the report's `manifest`. The desk verifies the
+records once before the two cost runs. Historical execution uses synthetic liquidity
+and has no live trading capability.
 
-Version 2 registers a bundled implementation through `StrategyPlugin.native`. The registration
-provides labels and options. The engine supplies positions and fills. Native reports include
+The compiled RSI uses `StrategyPlugin.native`. Pairs, momentum and migrated TestStrategy
+studies use `StrategyPlugin.targets`. The desk also recognizes earlier uploads of the
+bundled portfolio plugin. The engine supplies positions and fills. Native reports include
 the build and strategy digests, catalog ID, exact trading costs and fill assumptions. Saved
 version 1 results remain readable. Perpetual Shadow is disabled for the new registrations
 pending sandbox funding support. See the [migration status](RUST_MIGRATION.md).

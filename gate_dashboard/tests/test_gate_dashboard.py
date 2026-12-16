@@ -5,17 +5,10 @@ import hmac
 import json
 import unittest
 from decimal import Decimal
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 
-from gate_dashboard.backtest import (
-    Candle,
-    WilderRsi,
-    run_gate_backtest,
-    shock,
-    simulate,
-)
 from gate_dashboard.basis_research import convergence_screen, currency_at, spreads
 from gate_dashboard.gate import (
     Credentials,
@@ -27,42 +20,6 @@ from gate_dashboard.gate import (
 from gate_dashboard.service import basis_row
 
 D = Decimal
-
-
-class TestScalpFunding(unittest.IsolatedAsyncioTestCase):
-    async def test_gate_publication_delay_uses_scheduled_hour_mark(self):
-        end = 5 * 86_400
-        interval = 28_800
-        delayed = end - 3 * interval
-        gate = AsyncMock()
-        gate.contract.return_value = {
-            "quanto_multiplier": "10",
-            "order_size_min": "1",
-            "order_size_max": "1000",
-            "taker_fee_rate": "0.00075",
-            "funding_interval": interval,
-        }
-        gate.funding.return_value = [
-            {"t": t + (t == delayed), "r": "0.001"}
-            for t in range(end - 2 * 86_400, end, interval)
-        ]
-
-        async def candles(symbol, period, start, stop, *, mark=False):
-            step = 3600 if mark else 300
-            return [
-                {"t": timestamp, **dict.fromkeys("ohlc", "100"), "v": "1"}
-                for timestamp in range(start, stop, step)
-            ]
-
-        gate.historical_candles.side_effect = candles
-        with (
-            patch("gate_dashboard.backtest.current_ms", return_value=end * 1000),
-            patch("gate_dashboard.backtest.simulate", wraps=simulate) as engine,
-        ):
-            await run_gate_backtest(gate, "XRP_USDT", 2)
-        funding = engine.call_args.args[-1]
-        self.assertEqual(funding[delayed], (D("0.001"), D(100)))
-        self.assertNotIn(delayed + 1, funding)
 
 
 class TestGateTransport(unittest.IsolatedAsyncioTestCase):
@@ -164,17 +121,6 @@ class TestMarketResearch(unittest.TestCase):
             convergence_screen(markets, basis, conversion, signal, 15)["events"], []
         )
 
-    def test_closed_hour_rsi_extremes_and_shock_filter(self):
-        for seq, expected in [(range(15), 100), (range(15, 0, -1), 0), ([25] * 15, 50)]:
-            rsi = WilderRsi()
-            outputs = [rsi.update(D(close)) for close in seq]
-            self.assertEqual(outputs[:-1], [None] * 14)
-            self.assertEqual(outputs[-1], expected)
-        quiet = Candle(0, D("100"), D("100.1"), D("99.9"), D("100"))
-        sudden = Candle(300, D("100"), D("103"), D("99"), D("102"))
-        self.assertFalse(shock(quiet, [quiet] * 24))
-        self.assertTrue(shock(sudden, [quiet] * 24))
-
     def test_basis_uses_directional_quotes_and_rejects_old_quotes(self):
         self.assertIsNone(quote_update("101", "100", "1", "1")["bid"])
         rows = {
@@ -201,63 +147,3 @@ class TestMarketResearch(unittest.TestCase):
         self.assertLess(D(result["buy_usd1"]), D(0))
         rows["BTC_USD1"]["quote_at"] = 2000
         self.assertIsNone(basis_row("BTC", rows, fx, 10000)["sell_usd1"])
-
-    def test_flat_fixture_stays_flat_and_uses_no_future_prices(self):
-        candles = [
-            Candle(t, D("100"), D("100.01"), D("99.99"), D("100"))
-            for t in range(0, 72 * 3600, 300)
-        ]
-        result = simulate(
-            candles, "BTC_USDT", 48 * 3600, D("0.01"), D(1), D(100), D("0.00075"), {}
-        )
-        self.assertEqual(result["trade_count"], 0)
-        self.assertEqual(D(result["net"]), 0)
-        self.assertEqual(D(result["trend_rsi"]), 50)
-
-    def test_rsi_pullback_enters_next_open_unless_signal_range_or_open_gaps(self):
-        warmup = 48 * 12
-        for moved in (None, "gap", "range"):
-            with self.subTest(moved=moved):
-                candles = []
-                close = D(100)
-                for index in range(warmup + 65):
-                    opening = close
-                    if index < warmup:
-                        close += D("0.025")
-                    elif index < warmup + 12:
-                        close -= D("0.11")
-                    else:
-                        close += D("0.12")
-                    if moved == "gap" and index == warmup + 17:
-                        opening *= D("1.004")
-                    width = (
-                        D("0.45")
-                        if moved == "range" and index == warmup + 16
-                        else D("0.02")
-                    )
-                    candles.append(
-                        Candle(
-                            index * 300,
-                            opening,
-                            max(opening, close) + width,
-                            min(opening, close) - width,
-                            close,
-                        )
-                    )
-                result = simulate(
-                    candles,
-                    "BTC_USDT",
-                    warmup * 300,
-                    D("0.01"),
-                    D(1),
-                    D(10000),
-                    D("0.00075"),
-                    {},
-                )
-                if moved:
-                    self.assertEqual(result["trade_count"], 0)
-                    self.assertEqual(result["shock_blocks"], 1)
-                else:
-                    self.assertEqual(result["trade_count"], 1)
-                    self.assertEqual(result["trades"][0]["side"], "Long")
-                    self.assertEqual(result["trades"][0]["opened"], (warmup + 17) * 300)

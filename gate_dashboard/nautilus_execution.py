@@ -29,8 +29,6 @@ from nautilus_trader.model import (
     OrderType,
     PositionSide,
     PositionStatusReport,
-    Price,
-    Quantity,
     TimeInForce,
     TradeId,
     TraderId,
@@ -46,10 +44,8 @@ from .gate import (
     testnet_notifications,
     timestamp_ms,
 )
-from .instruments import instrument_id
+from .instruments import VENUE, as_price, as_quantity, instrument_id
 from .nautilus_node import (
-    BY_SYMBOL,
-    VENUE,
     FeedMonitor,
     GateDataConfig,
     GateDataFactory,
@@ -75,14 +71,6 @@ def decimal_field(row: dict, name: str) -> Decimal:
     return value
 
 
-def as_price(value: Decimal) -> Price:
-    return Price.from_str(format(value, "f"))
-
-
-def as_quantity(value: Decimal) -> Quantity:
-    return Quantity.from_str(format(abs(value), "f"))
-
-
 def as_money(value: Decimal) -> Money:
     return Money.from_str(f"{value:f} USDT")
 
@@ -93,7 +81,7 @@ def ts_ns(raw, default: int) -> int:
 
 def _report_instrument(symbol: str) -> InstrumentId:
     if symbol in TEST_SYMBOLS:
-        return BY_SYMBOL[symbol]
+        return instrument_id(GateProduct.FUTURES, symbol)
     product = GateProduct.OPTIONS if "-" in symbol else GateProduct.DELIVERY
     try:
         return instrument_id(product, symbol)
@@ -254,11 +242,16 @@ class GateExecutionClient(ExecutionClient):
         raise GateError("Execution supports allowlisted USDT testnet instruments")
 
     def _client_id(self, row: dict) -> ClientOrderId | None:
-        found = self.journal.find(
-            self.account_key,
-            reference=row.get("text"),
-            venue_id=str(row.get("order_id", row.get("id"))),
-        )
+        try:
+            found = self.journal.find(
+                self.account_key,
+                reference=row.get("text"),
+                venue_id=str(row.get("order_id", row.get("id"))),
+                symbol=row.get("contract"),
+            )
+        except JournalConflict as exc:
+            self.ready = False
+            raise GateError(str(exc)) from exc
         return ClientOrderId(found["client_id"]) if found else None
 
     def order_report(self, row: dict) -> OrderStatusReport:
@@ -292,7 +285,7 @@ class GateExecutionClient(ExecutionClient):
             OrderType.LIMIT if price else OrderType.MARKET,
             TIFS[tif],
             status,
-            as_quantity(size),
+            as_quantity(abs(size)),
             as_quantity(filled),
             ts_ns(row.get("create_time"), now),
             ts_ns(
@@ -328,7 +321,7 @@ class GateExecutionClient(ExecutionClient):
             VenueOrderId(str(row["order_id"])),
             TradeId(str(row["id"])),
             OrderSide.BUY if size > 0 else OrderSide.SELL,
-            as_quantity(size),
+            as_quantity(abs(size)),
             as_price(price),
             as_money(fee),
             LiquiditySide.MAKER if role == "maker" else LiquiditySide.TAKER,
@@ -355,7 +348,7 @@ class GateExecutionClient(ExecutionClient):
             self.account_id,
             _report_instrument(symbol),
             side,
-            as_quantity(size),
+            as_quantity(abs(size)),
             ts_ns(row.get("update_time"), now),
             now,
             avg_px_open=number(row.get("entry_price")) if size else None,
@@ -387,6 +380,7 @@ class GateExecutionClient(ExecutionClient):
                 if (
                     fill.instrument_id != report.instrument_id
                     or fill.venue_order_id != report.venue_order_id
+                    or fill.client_order_id != report.client_order_id
                     or fill.order_side != report.order_side
                 ):
                     raise GateError(
@@ -595,14 +589,25 @@ class GateExecutionClient(ExecutionClient):
         if order is None:
             raise GateError("Gate testnet cancel requires a cached order")
         async with self.poll_lock:
-            found = self.journal.find(
-                self.account_key, client_id=str(command.client_order_id)
-            )
-            order_id = (
-                str(command.venue_order_id)
-                if command.venue_order_id
-                else (found or {}).get("venue_id")
-            )
+            symbol = self._symbol(command.instrument_id)
+            try:
+                found = self.journal.find(
+                    self.account_key,
+                    client_id=str(command.client_order_id),
+                    venue_id=str(command.venue_order_id)
+                    if command.venue_order_id
+                    else None,
+                    symbol=symbol,
+                )
+            except JournalConflict as exc:
+                self.ready = False
+                raise GateError(str(exc)) from exc
+            order_id = (found or {}).get("venue_id")
+            if order.instrument_id != command.instrument_id or (
+                order.venue_order_id and str(order.venue_order_id) != order_id
+            ):
+                self.ready = False
+                raise GateError("Cached order disagrees with the Gate cancel request")
             if not order_id:
                 self.generate_order_cancel_denied(
                     order,
@@ -611,7 +616,7 @@ class GateExecutionClient(ExecutionClient):
                     command.command_id,
                 )
                 return
-            self.tracked[order_id] = self._symbol(command.instrument_id)
+            self.tracked[order_id] = symbol
             try:
                 row = await self.gate.cancel(order_id)
             except GateError as exc:
@@ -625,6 +630,11 @@ class GateExecutionClient(ExecutionClient):
                         command.command_id,
                     )
                 return
+            if str(row.get("id")) != order_id or row.get("contract") != symbol:
+                self.ready = False
+                raise GateError(
+                    "Gate cancel response disagrees with the requested order"
+                )
             await self._report_row(row)
 
     async def _query_account(self, command) -> None:

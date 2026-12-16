@@ -1,8 +1,6 @@
 """Offline execution checks for the desk's downstream Nautilus worker."""
 
 import json
-import subprocess
-import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -13,23 +11,49 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from gate_dashboard.backtest import STEP, Candle, simulate
+from gate_dashboard.engine import RSI_STEP as STEP
+from gate_dashboard.engine import run_catalog
+from gate_dashboard.execution import DAY, HOUR, SLIPPAGE, Contract, MarketBar
 from gate_dashboard.gate import GateError
 from gate_dashboard.history import open_history
-from gate_dashboard.native import embedded, manager, worker_environment
-from gate_dashboard.portfolio import DAY, HOUR, Contract, MarketBar
+from gate_dashboard.native import manager
+from gate_dashboard.native_catalog import portfolio_inputs, write_catalog
+from gate_dashboard.performance import report
 from gate_dashboard.research_worker import ResearchWorker
 from gate_dashboard.scenarios import END
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
 from gate_dashboard.strategies.gate_rsi import build_strategy
+from gate_dashboard.strategy_imports import BacktestRequest, StrategyRegistry
 from gate_dashboard.tests.test_strategy_imports import example
 
 D = Decimal
 SYMBOL = "BTC_USDT"
 
 
-def pullback(direction: int) -> list[Candle]:
+def replay_pullback(
+    bars: list[MarketBar],
+    contract: Contract,
+    funding: dict,
+    *,
+    slippage: Decimal = SLIPPAGE,
+    start: int = 48 * HOUR,
+) -> dict:
+    """Exercise the same catalog, native strategy and report as the worker."""
+    data = {SYMBOL: (contract, {i * STEP: b for i, b in enumerate(bars)}, funding)}
+    inputs, manifest = portfolio_inputs(data)
+    end = len(bars) * STEP
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        key = write_catalog(
+            root, data, manifest, start, end, STEP, inputs=inputs, slippage=slippage
+        )
+        raw = run_catalog(root / key, SYMBOL, slippage)
+        request = BacktestRequest("rsi_pullback", "fixture", start, end, {}, root)
+        return report(raw, request, SYMBOL)
+
+
+def pullback(direction: int) -> list[MarketBar]:
     """Warm up both RSIs, pull back and then cross the entry threshold."""
     bars = []
     close = D(80 if direction > 0 else 100)
@@ -38,35 +62,59 @@ def pullback(direction: int) -> list[Candle]:
         move = "0.025" if i < 576 else "-0.11" if i < 588 else "0.12"
         close += direction * D(move)
         bars.append(
-            Candle(
-                i * STEP,
+            MarketBar(
                 opening,
+                close,
                 max(opening, close) + D("0.02"),
                 min(opening, close) - D("0.02"),
-                close,
+                D(1),
             )
         )
     return bars
 
 
 class TestNativeDesk(unittest.TestCase):
-    def test_entry_uses_next_open_and_rejects_a_large_gap(self):
+    def test_trend_rsi_uses_only_closed_hours(self):
+        spec = Contract(D(1), D(1), D(10), D(0), D("0.01"))
+        for direction, expected in [(1, 100), (-1, 0), (0, 50)]:
+            with self.subTest(direction=direction):
+                bars = []
+                for t in range(STEP, 15 * HOUR + 1, STEP):
+                    price = D(100 + direction * (t // HOUR) if t % HOUR == 0 else 150)
+                    bars.append(MarketBar(price, price, price, price, D(1)))
+                result = replay_pullback(bars, spec, {}, start=HOUR)
+                self.assertEqual([p["rsi"] for p in result["curve"][:-1]], [None] * 14)
+                self.assertEqual(D(result["trend_rsi"]), expected)
+
+    def test_entry_uses_next_open_unless_range_or_gap_blocks_it(self):
         entry = 576 + 17
-        for gap in (D("0.05"), D(1)):
-            with self.subTest(gap=gap):
+        spec = Contract(D(1), D(1), D(10), D(0), D("0.001"))
+        for gap, wide, blocked in [
+            (D(0), False, False),
+            (D("0.05"), False, False),
+            (D(1), False, True),
+            (D(0), True, True),
+        ]:
+            with self.subTest(gap=gap, wide=wide):
                 bars = pullback(1)
-                price = bars[entry - 1].close + gap
+                signal = bars[entry - 1]
+                if wide:
+                    bars[entry - 1] = replace(
+                        signal,
+                        high=signal.close + D("0.45"),
+                        low=signal.open - D("0.45"),
+                    )
+                price = signal.close + gap
                 bars[entry] = replace(
                     bars[entry], open=price, high=max(price, bars[entry].high)
                 )
-                result = simulate(
-                    bars, SYMBOL, 48 * HOUR, D(1), D(1), D(10), D(0), {}, slippage=D(0)
-                )
-                if gap == 1:
+                result = replay_pullback(bars, spec, {}, slippage=D(0))
+                if blocked:
                     self.assertEqual(result["trades"], [])
                     self.assertEqual(result["shock_blocks"], 1)
                 else:
                     (trade,) = result["trades"]
+                    self.assertEqual(trade["side"], "Long")
                     self.assertEqual(trade["opened"], entry * STEP)
                     self.assertEqual(D(trade["entry"]), price)
 
@@ -77,17 +125,8 @@ class TestNativeDesk(unittest.TestCase):
                 bars = pullback(direction)
                 # The first settlement is just before entry. Only the next one posts.
                 payments = {t: (D("0.002"), D(100)) for t in (opened, opened + STEP)}
-                report = simulate(
-                    bars,
-                    SYMBOL,
-                    48 * HOUR,
-                    D(1),
-                    D(1),
-                    D(10),
-                    D("0.00075"),
-                    payments,
-                    slippage=D(0),
-                )
+                spec = Contract(D(1), D(1), D(10), D("0.00075"), D("0.001"))
+                report = replay_pullback(bars, spec, payments, slippage=D(0))
                 (trade,) = report["trades"]
                 self.assertEqual(trade["opened"], opened)
                 self.assertEqual(D(trade["entry"]), bars[opened // STEP].open)
@@ -127,77 +166,106 @@ class TestNativeDesk(unittest.TestCase):
         self.assertEqual(Contract.historical(spec).minimum, 1)
         self.assertEqual(spec["order_size_min"], 0)
 
-    def test_isolated_worker_reads_a_complete_archive_and_reopens_the_same_report(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        path = root / "history.sqlite3"
-        start = END - 14 * DAY
-        spec = {
-            "name": SYMBOL,
-            "quanto_multiplier": "1",
-            "order_size_min": "1",
-            "order_size_max": "10",
-            "taker_fee_rate": "0.00075",
-            "order_price_round": "0.001",
-            "funding_interval": 8 * HOUR,
-        }
-        with open_history(path, root, start, END) as history:
-            with history._db as db:
+
+class TestNativeWorker(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = ShadowStore(self.root / "runs.sqlite3")
+        self.worker = ResearchWorker(self.store)
+        self.start = END - 14 * DAY
+        self.history = self.enterContext(
+            open_history(self.root / "history.sqlite3", self.root, self.start, END)
+        )
+
+    def seed_history(self, symbols, *, fee, rate):
+        bar = MarketBar(D(100), D(100), D(100), D(100), D(1))
+        for symbol in symbols:
+            spec = {
+                "name": symbol,
+                "quanto_multiplier": "1",
+                "order_size_min": "0.01",
+                "order_size_max": "1000",
+                "enable_decimal": True,
+                "taker_fee_rate": fee,
+                "order_price_round": "0.001",
+                "funding_interval": 8 * HOUR,
+            }
+            with self.history._db as db:
                 db.execute(
-                    "INSERT INTO contracts VALUES (?,?)", (SYMBOL, json.dumps(spec))
+                    "INSERT INTO contracts VALUES (?,?)", (symbol, json.dumps(spec))
                 )
                 db.executemany(
                     "INSERT INTO settlements VALUES (?,?,?,?)",
                     (
-                        (SYMBOL, t, "0.002", "100")
+                        (symbol, t, rate, "100")
                         if t % (8 * HOUR) == 0
-                        else (SYMBOL, t, None, None)
-                        for t in range(start, END, HOUR)
+                        else (symbol, t, None, None)
+                        for t in range(self.start, END, HOUR)
                     ),
                 )
-            flat = MarketBar(D(100), D(100), D(100), D(100), D(20))
-            history._save_bars(
-                SYMBOL, ((t, flat) for t in range(start - 3 * DAY, END, STEP))
+            self.history._save_bars(
+                symbol, ((t, bar) for t in range(self.start - 3 * DAY, END, STEP))
             )
-        command = [sys.executable]
-        if not embedded():
-            command.extend(("-m", "gate_dashboard.native"))
-        command.extend(
-            (
-                "-m",
-                "gate_dashboard.backtest_worker",
-                "rsi_pullback",
-                "14d",
-                "--history-db",
-                str(path),
-                "--strategy-root",
-                str(Path(__file__).resolve().parents[1]),
-                "--package",
-                "gate_rsi",
-            )
+
+    async def test_flat_rsi_worker_repeats_and_persists_the_same_report(self):
+        self.seed_history((SYMBOL,), fee="0.00075", rate="0.002")
+        root = Path(__file__).resolve().parents[1]
+        first = await self.worker.run(
+            "rsi_pullback", "14d", root=root, package="gate_rsi"
         )
-
-        def run():
-            output = subprocess.check_output(
-                command, env=worker_environment(), timeout=60
-            )
-            return json.loads(output)["result"]
-
-        first = run()
-        self.assertEqual(first, run())
+        second = await self.worker.run(
+            "rsi_pullback", "14d", root=root, package="gate_rsi"
+        )
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first, {**second, "id": first["id"]})
+        self.assertEqual(ShadowStore(self.store.path).backtest(first["id"]), first)
         self.assertEqual(first["report_version"], 2)
         self.assertEqual(first["history"], {"requests": 0, "inserted": 0})
         self.assertEqual(first["missing_frames"], 0)
-        self.assertEqual(first["taker_rate"], spec["taker_fee_rate"])
+        self.assertEqual(first["taker_rate"], "0.00075")
         self.assertEqual(len(first["curve"]), 14 * 24 + 1)
         self.assertEqual(first["trade_count"], 0)
+        self.assertEqual(D(first["net"]), 0)
+        self.assertEqual(D(first["trend_rsi"]), 50)
         self.assertIsNone(first["performance"]["sharpe"])
         self.assertEqual(D(first["performance"]["annual_vol"]), 0)
         self.assertTrue(
-            (root / "catalogs" / first["catalog_id"] / "manifest.json").is_file()
+            (self.root / "catalogs" / first["catalog_id"] / "manifest.json").is_file()
         )
-        store = ShadowStore(root / "runs.sqlite3")
-        saved = store.record_backtest(first)
-        self.assertEqual(ShadowStore(store.path).backtest(saved["id"]), saved)
+
+    async def test_target_worker_runs_the_registered_source_only(self):
+        self.seed_history((SYMBOL, "ETH_USDT"), fee="0", rate="0")
+        source = Path(__file__).resolve().parents[1] / "examples" / "target_weights.py"
+        folder = self.root / "strategies"
+        folder.mkdir()
+        (folder / "dashboard.toml").write_text("[plugins.example]\nenabled = true\n")
+        (folder / "example.py").write_bytes(source.read_bytes())
+        plugin = StrategyRegistry().validate_upload("example", source.read_text())
+        self.assertIsNone(plugin.create)
+        self.assertIsNone(plugin.backtest)
+        self.assertTrue(plugin.supports_backtest)
+
+        async def run(source_id):
+            return await self.worker.run(
+                "delayed_weights",
+                "14d",
+                root=self.root,
+                package="example",
+                source_id=source_id,
+                options={"slippage_bp": "0"},
+            )
+
+        result = await run(plugin.source_id)
+        self.assertEqual(result["report_version"], 2)
+        self.assertEqual(result["history"], {"requests": 0, "inserted": 0})
+        self.assertEqual(result["trade_count"], 2)
+        self.assertEqual({t["opened"] for t in result["trades"]}, {self.start + STEP})
+        self.assertEqual({t["closed"] for t in result["trades"]}, {END})
+        self.assertEqual(D(result["net"]), 0)
+        self.assertEqual(result["position_snapshots"][-1]["positions"], [])
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            await run("example/old")
+        self.assertEqual(len(self.store.backtests()), 1)
 
 
 class TestComparisonRecovery(unittest.IsolatedAsyncioTestCase):

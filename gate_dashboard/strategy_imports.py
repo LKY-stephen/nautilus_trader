@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
+from .execution import TargetStudy
 from .history import MarketHistory
 from .shadow import STOPPING, ShadowStore
 from .shadow_recovery import check_recovery
@@ -139,9 +140,10 @@ class StrategyPlugin:
     backtest: Callable[[BacktestRequest], dict] | None = None
     parameters: dict[str, StrategyParameter] | None = None
 
-    # Version 2 selects a compiled strategy. A plugin never supplies its fills.
+    # Version 2 selects native execution. A plugin never supplies its fills.
     native_strategy: str | None = None
     source_id: str = field(default="", repr=False, compare=False)
+    study: Callable[[BacktestRequest], TargetStudy] | None = None
 
     @classmethod
     def native(
@@ -165,6 +167,27 @@ class StrategyPlugin:
                     step="0.1",
                 )
             },
+        )
+
+    @classmethod
+    def targets(
+        cls,
+        name: str,
+        variants: dict[str, str],
+        study: Callable[[BacktestRequest], TargetStudy],
+        *,
+        parameters: dict[str, StrategyParameter] | None = None,
+        validate: Callable[[], None] | None = None,
+    ) -> "StrategyPlugin":
+        """Register a Python decision factory with the desk's Rust target strategy."""
+        native = cls.native(name, "targets", variants)
+        if "slippage_bp" in (parameters or {}):
+            raise ValueError("The desk supplies slippage_bp")
+        return replace(
+            native,
+            study=study,
+            parameters={**native.parameters, **(parameters or {})},
+            validate=validate or native.validate,
         )
 
     @property
@@ -259,7 +282,13 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
         not isinstance(plugin, StrategyPlugin)
         or type(plugin.api_version) is not int
         or (plugin.api_version, plugin.native_strategy)
-        not in ((API_VERSION, None), (2, "rsi_pullback"), (2, "portfolio"))
+        not in (
+            (API_VERSION, None),
+            (2, "rsi_pullback"),
+            (2, "portfolio"),
+            (2, "targets"),
+        )
+        or (plugin.study is not None) != (plugin.native_strategy == "targets")
     ):
         raise ValueError("Unsupported strategy interface version")
     if (
@@ -297,7 +326,7 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
             if plugin.native_strategy == "rsi_pullback"
             else set(UNIVERSES)
         )
-        if not plugin.variants.keys() <= allowed:
+        if plugin.study is None and not plugin.variants.keys() <= allowed:
             raise ValueError("Unknown native strategy variant")
         if not embedded():
             raise ValueError("This strategy requires the Rust desk")
@@ -306,7 +335,20 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
             for f in (plugin.create, plugin.backtest, plugin.create_configured)
         ):
             raise ValueError("Native strategies cannot supply an execution function")
-        if set(defaults) != {"slippage_bp"}:
+        if plugin.study is not None:
+            if any(
+                test(plugin.study)
+                for test in (
+                    inspect.iscoroutinefunction,
+                    inspect.isasyncgenfunction,
+                    inspect.isgeneratorfunction,
+                )
+            ):
+                raise ValueError("Expected a synchronous target study factory")
+            inspect.signature(plugin.study).bind(None)
+        if "slippage_bp" not in defaults or (
+            plugin.study is None and len(defaults) != 1
+        ):
             raise ValueError("Expected the slippage_bp parameter")
         return
     if plugin.create is None:
@@ -538,6 +580,11 @@ class StrategyRegistry:
             if other != name:
                 reserved.update(current.variants)
         check_plugin(plugin, reserved)
+        if plugin.native_strategy == "portfolio":
+            # Previously uploaded gate_portfolio.py files used this registration.
+            from .portfolio import study
+
+            plugin = replace(plugin, native_strategy="targets", study=study)
         return replace(plugin, source_id=f"{name}/{hashlib.sha256(source).hexdigest()}")
 
     def activate(self, name: str) -> None:

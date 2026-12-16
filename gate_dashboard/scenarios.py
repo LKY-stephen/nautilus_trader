@@ -8,11 +8,10 @@ from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 
-from .backtest import STEP as FIVE_MINUTES
-from .backtest import Candle
-from .gate import FUNDING_CLOCK_SKEW, GateError
-from .portfolio import DAY, HOUR, MarketBar
+from .execution import DAY, HOUR, MarketBar
+from .gate import FUNDING_CLOCK_SKEW, INTERVALS, GateError
 
+FIVE_MINUTES = INTERVALS["5m"]
 MARKET = Path(__file__).resolve().parents[1] / "shared_data" / "market"
 END = int(datetime(2026, 12, 14, tzinfo=UTC).timestamp())
 SCENARIOS = {
@@ -71,8 +70,7 @@ def archived_funding(
     return rates, marks
 
 
-def _settlements(root: Path, symbol: str, start: int, end: int, interval: int) -> dict:
-    rates, marks = archived_funding(root, symbol, start, end)
+def checked_settlements(symbol, start, end, interval, rates, marks):
     times = sorted(rates)
     if (
         not times
@@ -150,13 +148,4 @@ def aggregate(
                 min(b.low for b in bucket),
                 sum(b.volume for b in bucket),
             )
-    return bars
-
-
-def _bars(root: Path, symbol: str, start: int, end: int, step: int) -> dict:
-    bars = aggregate(archived_candles(root, symbol, start, end), step)
-    if end - step not in bars:
-        raise GateError(f"Missing final candle for {symbol}")
-    if step == FIVE_MINUTES:
-        return {t: Candle(t, b.open, b.high, b.low, b.close) for t, b in bars.items()}
     return bars

@@ -8,9 +8,9 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from gate_dashboard.execution import HOUR
 from gate_dashboard.gate import GateError, GateRest
 from gate_dashboard.history import open_history
-from gate_dashboard.portfolio import HOUR
 
 SYMBOL = "BTC_USDT"
 PRICE = "1234.000000000000000001"
@@ -178,7 +178,7 @@ class TestMarketHistory(unittest.TestCase):
                 "taker_fee_rate": "0.00075",
                 "funding_interval": 8 * HOUR,
             },
-            [{"t": 8 * HOUR, "r": "0.001"}, {"t": 12 * HOUR, "r": "0.002"}],
+            [{"t": 8 * HOUR + 1, "r": "0.001"}, {"t": 12 * HOUR, "r": "0.002"}],
             [{"t": 8 * HOUR - 900, "c": "100"}],
             GateError("Unavailable"),
             [{"t": 12 * HOUR - 900, "c": "101"}],
@@ -192,6 +192,8 @@ class TestMarketHistory(unittest.TestCase):
         with open_history(self.database, self.archive, 8 * HOUR, 16 * HOUR) as history:
             result = history.settlements(SYMBOL)
             self.assertEqual(history.requests, 1)
+            self.assertEqual(result[8 * HOUR], (Decimal("0.001"), Decimal(100)))
+            self.assertNotIn(8 * HOUR + 1, result)
             self.assertEqual(result[12 * HOUR], (Decimal("0.002"), Decimal(101)))
             self.assertEqual(
                 history.settlements(SYMBOL, start=11 * HOUR, end=13 * HOUR),

@@ -24,10 +24,13 @@ def binary() -> Path:
     )
 
 
-def launch(args: list[str]) -> None:
+def launch(args: list[str], *, public: bool = False) -> None:
     root = Path(__file__).resolve().parents[2]
     paths = [str(root), str(root / "python"), *sys.path]
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(dict.fromkeys(paths)))
+    env = worker_environment() if public else dict(os.environ)
+    if public and "GATE_DASHBOARD_STATE" in os.environ:
+        env["GATE_DASHBOARD_STATE"] = os.environ["GATE_DASHBOARD_STATE"]
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
     exe = binary()
     os.execve(exe, [str(exe), *args], env)
 

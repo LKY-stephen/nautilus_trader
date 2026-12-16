@@ -15,19 +15,28 @@ from unittest.mock import patch
 import httpx
 
 from gate_dashboard.backtest_worker import _report
-from gate_dashboard.gate import GateError
-from gate_dashboard.performance import performance
-from gate_dashboard.portfolio import (
+from gate_dashboard.engine import targets
+from gate_dashboard.execution import (
     DAY,
     HOUR,
     STEP,
     Contract,
     MarketBar,
-    Signal,
-    simulate_portfolio,
+    TargetStudy,
 )
+from gate_dashboard.gate import GateError
+from gate_dashboard.performance import performance
+from gate_dashboard.portfolio import PortfolioSignals
 from gate_dashboard.research_worker import ResearchWorker
-from gate_dashboard.scenarios import END, MARKET, SCENARIOS, _bars, _settlements
+from gate_dashboard.scenarios import (
+    END,
+    MARKET,
+    SCENARIOS,
+    aggregate,
+    archived_candles,
+    archived_funding,
+    checked_settlements,
+)
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
 from gate_dashboard.strategy_imports import BacktestRequest
@@ -60,13 +69,24 @@ class TestScenarioData(unittest.TestCase):
                         stream.write(
                             f"{t},{0 if t == 900 else 1},1.02,1.05,0.98,1.01\n"
                         )
-            bars = _bars(root, "BTC_USDT", 0, 3 * STEP, STEP)
+            bars = aggregate(archived_candles(root, "BTC_USDT", 0, 3 * STEP), STEP)
             self.assertEqual(
                 bars,
                 {2 * STEP: MarketBar(D("1.01"), D("1.02"), D("1.05"), D("0.98"), D(3))},
             )
-            with self.assertRaisesRegex(GateError, "final candle"):
-                _bars(root, "BTC_USDT", 0, STEP, STEP)
+            # Even with the previous complete candle, the worker must reject a
+            # window whose final candle is missing before writing a catalog.
+            spec = Contract(D(1), D(1), D(1000), D(0), D("0.01"))
+            data = {s: (spec, bars, {}) for s in ("BTC_USDT", "ETH_USDT")}
+            study = TargetStudy(data, lambda: PortfolioSignals("pairs"), warmup=0)
+            request = BacktestRequest(
+                "pairs", "fixture", 2 * STEP, 4 * STEP, {"slippage_bp": "0"}, root
+            )
+            with self.assertRaisesRegex(
+                ValueError, "Missing or zero-volume candles for BTC_USDT"
+            ):
+                targets(request, root / "catalogs", study)
+            self.assertFalse((root / "catalogs").exists())
 
     def test_merge_funding_once_and_require_a_mark_at_each_boundary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -77,38 +97,23 @@ class TestScenarioData(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(gzip.compress(json.dumps(rows).encode()))
 
+            def settlements():
+                rates, marks = archived_funding(root, "BTC_USDT", 0, 3 * HOUR)
+                return checked_settlements("BTC_USDT", 0, 3 * HOUR, HOUR, rates, marks)
+
             write("settlements/month", [{"t": HOUR + 3, "r": "0.0001"}])
             write("hourly_rl/funding", [[HOUR, "0.0001"], [2 * HOUR, "-0.00005"]])
             write("marks/month", [[HOUR, "100"]])
             with self.assertRaisesRegex(GateError, "Incomplete funding"):
-                _settlements(root, "BTC_USDT", 0, 3 * HOUR, HOUR)
+                settlements()
             write("hourly_rl/marks", [[2 * HOUR, "101.1"]])
             self.assertEqual(
-                _settlements(root, "BTC_USDT", 0, 3 * HOUR, HOUR),
+                settlements(),
                 {HOUR: (D("0.0001"), D(100)), 2 * HOUR: (D("-0.00005"), D("101.1"))},
             )
             write("hourly_rl/funding", [[HOUR, "0.0002"]])
             with self.assertRaisesRegex(GateError, "conflicting"):
-                _settlements(root, "BTC_USDT", 0, 3 * HOUR, HOUR)
-
-    def test_depleted_portfolio_stops_opening_trades(self) -> None:
-        spec = Contract(D(1), D(1), D(1000), D(0))
-        bars = {t: MarketBar(D(100), D(100)) for t in range(-3 * DAY, 2 * HOUR, STEP)}
-        data = {s: (spec, bars.copy(), {}) for s in ("BTC_USDT", "ETH_USDT")}
-        data["BTC_USDT"][1][0] = MarketBar(D(100), D(1300))
-        trade = Signal({"BTC_USDT": D(-1000), "ETH_USDT": D(1000)}, "Entry")
-
-        def signal(self, timestamp, frame, *, active, enabled):
-            return trade if enabled else None
-
-        with (
-            patch("gate_dashboard.portfolio.PortfolioSignals.close", signal),
-            patch("gate_dashboard.portfolio.PortfolioSignals.acknowledge_entry"),
-        ):
-            result = simulate_portfolio("pairs", data, 0, 2 * HOUR, D(0))
-        self.assertEqual(result["depleted_at"], STEP)
-        self.assertEqual(result["trade_count"], 2)
-        self.assertEqual([p["c"] for p in result["curve"]], ["-2000", "-2000"])
+                settlements()
 
     def test_account_statistics_use_net_equity_and_both_trade_sides(self) -> None:
         request = BacktestRequest("demo", "1y", 0, 2 * DAY, {}, MARKET)

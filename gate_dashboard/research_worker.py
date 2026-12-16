@@ -27,6 +27,7 @@ class BacktestSpec:
     package: str
     root: Path | None
     options: dict[str, str]
+    source_id: str = ""
 
     def arguments(self, period: str) -> tuple[str, ...]:
         source = (
@@ -40,6 +41,7 @@ class BacktestSpec:
             *source,
             "--package",
             self.package,
+            *(("--source-id", self.source_id) if self.source_id else ()),
             "--options",
             json.dumps(self.options, sort_keys=True),
         )
@@ -88,10 +90,13 @@ class ResearchWorker:
         root: Path | None,
         package: str,
         options: dict[str, str] | None = None,
+        source_id: str = "",
     ) -> dict:
         if period not in NATIVE_SCENARIOS:
             raise ValueError("Unknown backtest scenario")
-        config = BacktestSpec(strategy, package, root, options or {}).arguments(period)
+        config = BacktestSpec(
+            strategy, package, root, options or {}, source_id
+        ).arguments(period)
         if self.job and not self.job.task.done():
             if self.job.batch or self.job.config != config:
                 raise BacktestBusy("A different backtest is running")
@@ -139,14 +144,15 @@ class ResearchWorker:
         queue = job.queue
         while config := queue.next_run():
             job.config = tuple(config)
-            job.batch = queue.snapshot()
             self.state = "starting"
-            await self._checkpoint(job.batch)
-            if job.canceled:
-                queue.stopped()
-                break
+            await self._checkpoint(job)
+            report = None
             try:
-                queue.complete(await self._run(job))
+                if job.canceled:
+                    raise BacktestBusy("Backtest canceled")
+                result = await self._run(job)
+                queue.complete(result)
+                report = result
             except BacktestBusy:
                 queue.stopped()
             except (GateError, ValueError, OSError) as exc:
@@ -156,22 +162,26 @@ class ResearchWorker:
                 queue.fail("Unexpected backtest failure")
             finally:
                 job.process = None
-        batch = job.batch = queue.snapshot()
-        self.state = "stopping" if job.canceled else "running"
-        await self._checkpoint(batch)
-        self.state = batch["state"]
+            self.state = "stopping" if job.canceled else "running"
+            await self._checkpoint(job, report)
+        if job.canceled and job.batch["state"] != "stopped":
+            await self._checkpoint(job)
+        self.state = job.batch["state"]
 
-    async def _checkpoint(self, batch: dict) -> None:
+    async def _checkpoint(self, job: BacktestJob, report: dict | None = None) -> None:
+        snapshot = job.queue.snapshot()
         try:
-            await asyncio.to_thread(self.store.record_batch, batch)
+            await asyncio.to_thread(self.store.record_batch, snapshot, report)
         except Exception:
             LOG.exception("Failed to save backtest comparison")
+            batch = job.batch
             batch["error"] = "Comparison could not be saved. Check individual runs."
             batch["state"] = self.state = "failed"
             for item in batch["items"]:
                 if item["state"] in {"running", "queued"}:
                     item["state"] = "stopped"
             raise
+        job.batch = snapshot
 
     @staticmethod
     def _observe(task: asyncio.Task) -> None:
@@ -184,7 +194,6 @@ class ResearchWorker:
             job.canceled = True
             if job.queue is not None:
                 job.queue.stop()
-                job.batch = job.queue.snapshot()
             self.state = "stopping"
             if job.process and job.process.returncode is None:
                 self._terminate(job.process)
@@ -232,7 +241,7 @@ class ResearchWorker:
                 raise GateError(message["error"])
             report = message["result"]
             if job.batch:
-                report["batch_id"] = job.batch["id"]
+                return {**report, "batch_id": job.batch["id"], "id": uuid.uuid4().hex}
             result = await asyncio.to_thread(self.store.record_backtest, report)
             self.state = "completed"
             return result

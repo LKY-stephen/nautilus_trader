@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 
+from .execution import HOUR, STEP, Contract, MarketBar
 from .gate import (
     FUNDING_CLOCK_SKEW,
     INTERVALS,
@@ -19,7 +20,6 @@ from .gate import (
     number,
     settle_for,
 )
-from .portfolio import HOUR, STEP, Contract, MarketBar
 from .scenarios import (
     FIVE_MINUTES,
     aggregate,
@@ -177,21 +177,7 @@ class MarketHistory:
     def _fetch_bars(self, symbol: str, start: int, end: int) -> None:
         self.requests += 1
         rows = self._runner.run(self._gate.historical_candles(symbol, "5m", start, end))
-        page = {}
-        try:
-            for row in rows:
-                t = row["t"]
-
-                if (
-                    type(t) is not int
-                    or not start <= t < end
-                    or t % FIVE_MINUTES
-                    or t in page
-                ):
-                    raise GateError(f"Invalid candle time for {symbol}")
-                page[t] = candle(symbol, t, *(str(row[k]) for k in "ohlcv"))
-        except (KeyError, TypeError, InvalidOperation) as e:
-            raise GateError(f"Invalid candle data for {symbol}") from e
+        page = _candle_page(symbol, rows, start, end)
         self._save_bars(symbol, page.items())
         if len(page) != (end - start) // FIVE_MINUTES:
             raise GateError(
@@ -241,11 +227,15 @@ class MarketHistory:
         self.requests += 1
         page = self._runner.run(self._gate.funding(symbol, start, end))
         for row in page:
-            t = row["t"]
-            rate = number(row.get("r"))
-            if not start <= t < end or t % HOUR > FUNDING_CLOCK_SKEW or rate is None:
+            t, rate = row.get("t"), number(row.get("r"))
+            if (
+                type(t) is not int
+                or not start <= t < end
+                or t % HOUR > FUNDING_CLOCK_SKEW
+                or rate is None
+            ):
                 raise GateError(f"Invalid funding for {symbol}")
-            boundary = t // HOUR * HOUR
+            boundary = t - t % HOUR
             if rates.setdefault(boundary, rate) != rate:
                 raise GateError(f"Conflicting funding for {symbol}")
 
@@ -343,3 +333,21 @@ class MarketHistory:
                     )
             result[t] = Decimal(rate), Decimal(mark)
         return result
+
+
+def _candle_page(symbol: str, rows, start: int, end: int) -> dict[int, MarketBar]:
+    page = {}
+    try:
+        for row in rows:
+            t = row["t"]
+            if (
+                type(t) is not int
+                or not start <= t < end
+                or t % FIVE_MINUTES
+                or t in page
+            ):
+                raise GateError(f"Invalid candle time for {symbol}")
+            page[t] = candle(symbol, t, *(str(row[k]) for k in "ohlcv"))
+    except (KeyError, TypeError, InvalidOperation) as exc:
+        raise GateError(f"Invalid candle data for {symbol}") from exc
+    return page

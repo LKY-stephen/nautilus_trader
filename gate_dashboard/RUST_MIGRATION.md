@@ -6,21 +6,35 @@ The [local desk](README.md#run-locally) now launches the [Rust host](native/src/
 The host links the checkout's high-precision Nautilus crates and registers the same models
 for Python. The Synology image builds the same binary. The [comparison queue](native/src/lib.rs)
 owns run ordering, frozen parameters, cancellation and item state. Python handles HTTP,
-asynchronous pipes and SQLite checkpoints. A restarted manager labels unfinished work as
-interrupted and preserves completed reports.
+asynchronous pipes and SQLite checkpoints. A comparison report and its item update
+commit in one transaction. Workers check the scheduled plugin source digest.
+A restarted manager labels unfinished work as interrupted and preserves completed reports.
 
 The [RSI strategy](native/src/strategy.rs) and the [portfolio target strategy](native/src/targets.rs)
-share a [simulated venue](native/src/venue.rs). The original CLI functions now delegate to that
-venue. The old Python candle matchers and balance calculations have been removed. The worker
+share a [simulated venue](native/src/venue.rs). The dashboard and saved catalog replays use
+the same Rust execution paths. The Python candle simulators, their candle conversion layer
+and the per-order Python interface to the target account have been removed. The worker
 uses `BacktestEngine` directly to stream synthetic quote batches and read the cache. Schema 3
-catalogs include explicit funding boundaries. Schema 2 raw inputs remain readable.
+catalogs include explicit funding boundaries. The worker compares the Parquet instruments,
+candles, marks and rates with checksummed inputs before execution. Schema 2 raw inputs
+remain readable.
+
+The [target interface](TESTSTRATEGY.md) lets a Python strategy select signed weights or
+USDT targets. The Rust target executor controls settlement, execution timing, mark-to-market
+equity, drawdown stops and flattening. Both native runners reconcile closed positions with
+the final venue balance. The [report builder](performance.py) validates full-resolution
+marks before sampling the chart. CLI and dashboard portfolios share the same cost runs.
+The original tape reader and version 1 paper sessions still use the compatibility ledger.
 
 The [three bundled studies](README.md#native-research) are research-only. The existing
 Python strategy interface, Shadow sessions, Gate transports, account journal and authenticated
-testnet client remain in service. Uploads still execute trusted code in the dashboard process.
-Credential-file isolation, delayed live funding evidence, external strategy conversion and the
-bounded testnet validation in steps 3–5 remain open. The target design below describes those
-remaining changes as well as the original plan.
+testnet client remain in service. For credential separation, deploy the
+[two service modes](README.md#separate-strategies-from-account-credentials) under separate
+OS identities. In combined mode, uploads still execute trusted code in the dashboard process.
+The TestStrategy research bundle uses the target interface for all 23 migrated variants.
+The mixed manifest also enables version 1 for paper sessions and comparison. Complete
+historical coverage, paper execution with delayed funding and bounded testnet validation
+remain open. The target design below describes those steps and the original plan.
 
 ## Migration goal
 
@@ -86,11 +100,11 @@ stop accepting new risk and mark the run incomplete.
 
 | Responsibility   | Rust owner                                    | Retire after conversion                                                     |
 | ---------------- | --------------------------------------------- | --------------------------------------------------------------------------- |
-| Backtest fills   | `BacktestNode` and `SimulatedExchange`        | `backtest.py::simulate`, `CandlePortfolio` and `simulate_portfolio`         |
+| Backtest fills   | `BacktestEngine` and `SimulatedExchange`      | Version 1 plugin fill models once paper and historical callers migrate      |
 | Paper fills      | `LiveNode` and `SandboxExecutionClient`       | Matching in `shadow.py::ShadowRun` and `shadow_replay.py`                   |
 | Decisions        | Nautilus strategy runtime and clock           | Separate historical and paper decision loops                                |
 | Order validation | `RiskEngine` and instrument definitions       | Repeated rounding and generic order checks                                  |
-| History          | `ParquetDataCatalog` and `DataEngine`         | Separate loaders in `history.py`, `portfolio.py` and `backtest.py`          |
+| History          | `ParquetDataCatalog` and `DataEngine`         | Public history cache once the catalog covers missing intervals              |
 | Accounts         | `Cache`, `Portfolio` and `PortfolioSnapshot`  | `shadow.py::Ledger` and plugin balance books                                |
 | Statistics       | `PortfolioAnalyzer` and Rust report code      | Duplicate metrics in `backtest_worker.py` and `performance.py`              |
 | Gate data        | Gate `DataClient` and `nautilus-network`      | Transport in `gate.py` and `nautilus_node.py`                               |
@@ -111,9 +125,10 @@ Send exact amounts as decimal strings. Limit floating point to signals and stati
 
 ## Strategy and report contracts
 
-Today [the replay worker](backtest_worker.py) calls a plugin's `backtest` function and validates its
-returned equity and trades. [Shadow](service.py) starts an independent `PaperSession`. Some plugins
-own both simulators. Removing the bundled Python helpers alone would leave those plugins unchanged.
+The [replay worker](backtest_worker.py) sends version 2 target studies through
+[the native runner](engine.py). Version 1 plugins still supply a `backtest` function and
+their own trades. [Shadow](service.py) starts an independent version 1 `PaperSession`.
+A version 2 study cannot resume those sessions.
 
 Keep the variant ID, parameter schema and custom views in version 2 of the desk interface. Replace
 `backtest` and `create_configured` with a single strategy registration and declare required
@@ -158,18 +173,17 @@ from one pinned revision and precision mode. Follow the embedding guide so Pytho
 one set of Nautilus types. Test both local setup and the [Synology image](synology/Dockerfile).
 
 Inventory enabled uploads, external packages, CLI consumers and saved report versions. Freeze
-small input fixtures and expected decisions, orders, fills, costs and snapshots. The current
-101 offline tests pass on the installed package at dashboard revision `0f7ab77eee`. Repeat them
-against the aligned build and explain any differences before changing the default runner.
+small input fixtures and expected decisions, orders, fills, costs and snapshots. Run the
+[offline tests](tests/) against the aligned build and explain differences before changing
+the default runner.
 
 ### 2. Run one complete native backtest
 
-Use a `BTC_USDT` perpetual fixture and extract the RSI decisions from [backtest.py](backtest.py)
-into a Nautilus strategy. Register it as a pilot variant. For this variant, route the Backtest
-action to the Rust manager, which starts and stops one worker and collects its report. Reuse the
-[catalog writer](native_catalog.py) and keep the delivery counter as an ingestion test. Read the
-resulting trades and equity through the existing report view. This step needs no credentials or
-Gate connection.
+The [native desk tests](tests/test_native_desk.py) run the compiled RSI and a target
+plugin through `ResearchWorker.run` with a complete local history. The
+[replay tests](tests/test_execution_consistency.py) check the catalog records, trades
+and equity, including rejection of a replacement Parquet file with the same row count.
+These checks need no credentials or Gate connection.
 
 **Test order timing with a price gap.** The RSI study uses the next open. The
 [native bar model](../docs/concepts/backtesting/bar-execution.md#order-submission-timing)
@@ -179,7 +193,7 @@ to apply the entry gap rule and submit the order, with bar fills disabled. Use t
 engine fill price. Where only candles exist, require explicit acceptance of a labeled bar model
 before switching that variant.
 
-**Verify funding in the account.** The writer currently omits both settlement fields from
+**Verify funding in the account.** The schema 3 writer sets the settlement boundary on
 `FundingRateUpdate`. The [native exchange](../docs/concepts/backtesting/accounts-and-margin.md#funding)
 needs `next_funding_ns` or a valid interval boundary. A count of delivered rates proves only that
 the strategy saw them. Supply the boundary and matching mark. Preserve when data became observable
@@ -188,7 +202,7 @@ so a delayed rate cannot inform an earlier decision.
 For a fixture with 10 long contracts, a multiplier of one, a mark of 100 USDT and a
 settled rate of 0.002, require exactly one 2 USDT debit. Verify the position adjustment,
 account change and report agree. Test the opposite position, duplicate rates, missing marks and
-an entry exactly at the boundary using the [existing funding cases](tests/test_portfolio_shadow.py).
+an entry exactly at the boundary using the [funding cases](tests/test_execution_consistency.py).
 Check fees once per fill, a flat close and no outstanding orders. Repeating the same inputs,
 build and seed must reproduce the ordered decisions and economic events.
 
@@ -220,23 +234,18 @@ the reusable settlement behavior out of [the simulated exchange](../crates/backt
 for both venues. Test delayed marks against exposure at the original boundary. Pause new entries
 while required evidence is missing. Never patch the reported equity after a run.
 
-### 4. Convert remaining strategies and retire legacy execution
+### 4. Verify migrated studies and retire legacy execution
 
-The sibling `TestStrategy` checkout already separates some decisions from execution. Start with
-these interfaces and change the maintained sources and exporters for standalone uploads.
+The [TestStrategy guide](TESTSTRATEGY.md) covers the historical bundle, export sources
+and reproducible checks. Test the migrated variants with their original signal inputs.
 
-- For **Binance signals for Gate**, reuse `targets(history, **options)` in the ten basket strategies.
-  Start with `BG04213`. Preserve the ranking cutoff, decision schedule and delayed execution.
-  A shared Nautilus strategy converts signed weights into order deltas using portfolio equity,
-  actual positions, open orders and instrument increments. Replace the plugin's `_Book`.
-- For **pairs**, preserve the five-minute delay and both legs of the guarded pair. Exercise partial
-  fills, failed hedges and exposure limits before moving the remaining profiles.
-- For **allocators**, reuse `EqualWeightAllocation`, `RiskWeightedAllocation` and `DynamicRLAllocation`.
-  The existing `research/altcoins/nautilus_allocations.py` runner verifies target weights and zero
-  orders. Keep this as a decision test. To simulate execution, obtain each underlying strategy's
-  dated contract targets and market data. Net the required changes per contract before submission.
-  If only aggregate returns exist, label the run as allocation research. Never infer fills from
-  those returns or charge their embedded costs a second time.
+- For **baskets**, verify the ranking cutoff, rebalance calendar and delayed open. Compare
+  the signed weights and the actual contract quantities after applying venue increments.
+- For **pairs**, verify the five-minute and 30-second delays. Exercise partial fills,
+  failed hedges and exposure limits before enabling paper sessions.
+- For **allocators**, verify the dated contract targets, net positions and the decision
+  calendar. Returns-only research cannot establish fills. Avoid charging embedded
+  allocation costs a second time.
 
 Compare version 1 and native runs offline using identical inputs, one variant at a time. Check
 signal times and target sizes first, then order outcomes and account movements. Record the first
@@ -249,10 +258,11 @@ Check fees and marked equity at the configured times, block re-entry after a bre
 that a stop in one run leaves the other untouched.
 Move comparison scheduling and Shadow lifecycle to the manager. Test duplicate starts, invalid
 batches, cancellation, worker failure, restart and retrieval of previous reports through the API.
-After basket and allocation conversions, retire [profiler-based holdings capture](basket_replay.py),
-[truncated replays](allocation_replay.py) and browser position reconstruction for new runs.
-Keep version 1 reports labeled and readable. Require zero remaining supported callers and equivalent
-behavioral tests before removing each implementation, including CLI replay and tape readers.
+Version 2 reports use native position snapshots and drawdown stops. Older version 1 uploads
+still rely on [holdings capture](basket_replay.py) and [allocation stops](allocation_replay.py).
+Keep these adapters while those uploads remain supported. Preserve the browser fallback for
+saved reports without snapshots. Confirm the CLI replay and tape readers have replacements
+with equivalent tests before removing their interfaces.
 
 ### 5. Move Gate testnet execution last
 

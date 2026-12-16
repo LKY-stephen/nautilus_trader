@@ -20,8 +20,6 @@ from nautilus_trader.model import (
     AggressorSide,
     FundingRateUpdate,
     MarkPriceUpdate,
-    Price,
-    Quantity,
     QuoteTick,
     TradeId,
     TraderId,
@@ -39,7 +37,7 @@ from .gate import (
     settle_for,
     timestamp_ms,
 )
-from .instruments import VENUE, instrument_id, make_instrument
+from .instruments import VENUE, as_price, as_quantity, instrument_id, make_instrument
 from .products import GateProduct
 
 LOG = logging.getLogger(__name__)
@@ -193,10 +191,10 @@ class GateDataClient(MarketDataClient):
         self._handle_data(
             QuoteTick(
                 self._ids[symbol],
-                Price.from_str(f"{bid:.{price_precision}f}"),
-                Price.from_str(f"{ask:.{price_precision}f}"),
-                Quantity.from_str(f"{bid_size:.{size_precision}f}"),
-                Quantity.from_str(f"{ask_size:.{size_precision}f}"),
+                as_price(bid, price_precision),
+                as_price(ask, price_precision),
+                as_quantity(bid_size, size_precision),
+                as_quantity(ask_size, size_precision),
                 ts_event,
                 ts_init,
             )
@@ -208,8 +206,8 @@ class GateDataClient(MarketDataClient):
             self._handle_data(
                 TradeTick(
                     self._ids[symbol],
-                    Price.from_str(format(price, "f")),
-                    Quantity.from_str(format(abs(size), "f")),
+                    as_price(price),
+                    as_quantity(abs(size)),
                     AggressorSide.BUY if size > 0 else AggressorSide.SELL,
                     TradeId(str(row["id"])),
                     ts_event,
@@ -222,9 +220,7 @@ class GateDataClient(MarketDataClient):
         instrument = self._ids[symbol]
         if instrument in self._subscriptions["mark"] and mark is not None and mark > 0:
             self._handle_data(
-                MarkPriceUpdate(
-                    instrument, Price.from_str(format(mark, "f")), ts_event, ts_init
-                )
+                MarkPriceUpdate(instrument, as_price(mark), ts_event, ts_init)
             )
 
     async def _poll(self) -> None:

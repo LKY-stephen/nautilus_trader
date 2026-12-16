@@ -331,7 +331,7 @@ function renderPerformance(result) {
   const daily = p.worst_day == null ? "Daily data incomplete" : "Needs two days";
   const noTrades = "No closed trades";
   const stress = result.stress_slippage_rate
-    ? "15 bp spread per side plus fees"
+    ? format(Number(result.stress_slippage_rate) * 10000) + " bp spread per side plus fees"
     : "15 bp per side";
   function metrics(id, rows) {
     detailRows(

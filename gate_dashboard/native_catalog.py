@@ -23,7 +23,25 @@ NS = 1_000_000_000
 
 
 def _price(number: Decimal, precision: int) -> Price:
-    return Price.from_str(f"{number:.{precision}f}")
+    price = Price.from_str(f"{number:.{precision}f}")
+    if price.as_decimal() != number:
+        raise ValueError("Unrepresentable Gate price")
+    return price
+
+
+def perpetual(symbol: str, contract, observed_ns: int):
+    """Create the same instrument for catalog and streaming replays."""
+    return make_instrument(
+        {
+            "name": symbol,
+            "order_price_round": str(contract.tick),
+            "quanto_multiplier": str(contract.multiplier),
+            "order_size_min": str(contract.minimum),
+            "order_size_max": str(contract.maximum),
+            "enable_decimal": contract.fractional,
+        },
+        observed_ns=observed_ns,
+    )
 
 
 def write_catalog(
@@ -37,7 +55,7 @@ def write_catalog(
     inputs: dict[str, bytes],
 ) -> str:
     description = {
-        "schema": 2,
+        "schema": 3,
         "start": start,
         "end": end,
         "step": step,
@@ -63,20 +81,10 @@ def write_catalog(
                 raise ValueError(
                     f"Missing price increment for catalog instrument {symbol}"
                 )
-            instrument = make_instrument(
-                {
-                    "name": symbol,
-                    "order_price_round": str(contract.tick),
-                    "quanto_multiplier": str(contract.multiplier),
-                    "order_size_min": str(contract.minimum),
-                    "order_size_max": str(contract.maximum),
-                    "enable_decimal": contract.fractional,
-                },
-                observed_ns=min(bars) * NS,
-            )
+            instrument = perpetual(symbol, contract, min(bars) * NS)
             catalog.write_instruments([instrument])
             bar_type = BarType.from_str(
-                f"{BY_SYMBOL[symbol]}-{step // 60}-MINUTE-LAST-EXTERNAL"
+                f"{instrument.id}-{step // 60}-MINUTE-LAST-EXTERNAL"
             )
             if any(None in (bar.high, bar.low, bar.volume) for bar in bars.values()):
                 raise ValueError(
@@ -134,7 +142,9 @@ def write_catalog(
                 )
                 catalog.write_funding_rate_updates(
                     [
-                        FundingRateUpdate(instrument.id, rate, t * NS, t * NS)
+                        FundingRateUpdate(
+                            instrument.id, rate, t * NS, t * NS, next_funding_ns=t * NS
+                        )
                         for t, (rate, _) in sorted(funding.items())
                     ]
                 )
@@ -158,7 +168,7 @@ def read_catalog_inputs(
     if hashlib.sha256(manifest_bytes).hexdigest() != path.name:
         raise ValueError("Catalog directory does not match its input manifest")
     description = json.loads(manifest_bytes)
-    if description.get("schema") != 2:
+    if description.get("schema") not in (2, 3):
         raise ValueError("This catalog predates lossless strategy replay inputs")
     manifest = description["contracts"]
     if set(manifest) != set(symbols):

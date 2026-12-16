@@ -2,39 +2,39 @@
 
 import asyncio
 import json
-import logging
 import sqlite3
 import uuid
-from contextlib import closing, suppress
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .gate import (
     FUNDING_CLOCK_SKEW,
-    Credentials,
     GateError,
     GateRest,
     current_ms,
     number,
 )
+from .performance import equity_risk, performance
 from .portfolio import (
     CAPITAL,
     STEP,
     ZERO,
     Contract,
-    MarketBar,
     PortfolioSignals,
 )
-from .tape import MarketTape
 
-LOG = logging.getLogger(__name__)
-FEE_POLL_MS = 900_000
+if TYPE_CHECKING:
+    from .strategy_imports import PaperSession
+
 FEE_TTL_MS = 3_600_000
-FUNDING_SCHEDULE_POLL_MS = 60_000
 QUOTE_TTL_MS = 5_000
 MAX_UNHEDGED_MS = 5_000
-BAR_GRACE_MS = 30_000
 STOPPING = {"stopped", "failed", "interrupted"}
 
 
@@ -48,7 +48,13 @@ class ShadowStore:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
+        # Older comparison summaries lack metrics. Cache only their small, immutable
+        # results so polling a running batch doesn't reread years of equity marks.
+        self._legacy_metrics = lru_cache(maxsize=512)(self._report_metrics)
         self._settings: dict[str, tuple[str, dict[str, str]]] = {}
+        self._checkpoints: dict[str, Callable[[dict], str]] = {}
+        self._restoring = ContextVar("restoring", default=False)
+        self._suspended: set[str] = set()
         with closing(self.connect()) as conn, conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript("""
@@ -60,8 +66,14 @@ class ShadowStore:
                     kind TEXT NOT NULL, payload TEXT NOT NULL, equity TEXT
                 );
                 CREATE INDEX IF NOT EXISTS shadow_run_seq ON shadow_events(run_id, seq);
+                CREATE TABLE IF NOT EXISTS shadow_checkpoints (
+                    run_id TEXT PRIMARY KEY, data TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS backtest_results (
                     id TEXT PRIMARY KEY, created INTEGER NOT NULL, summary TEXT NOT NULL, result TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS backtest_batches (
+                    id TEXT PRIMARY KEY, created INTEGER NOT NULL, scenario TEXT NOT NULL, summary TEXT NOT NULL
                 );
             """)
             columns = {
@@ -69,8 +81,10 @@ class ShadowStore:
             }
             if "equity" not in columns:
                 conn.execute("ALTER TABLE shadow_events ADD COLUMN equity TEXT")
+            # The service restores checkpointed sessions after validating the scripts.
             previous = conn.execute(
-                "SELECT id,snapshot FROM shadow_runs WHERE state NOT IN ('stopped','failed','interrupted')"
+                "SELECT id,snapshot FROM shadow_runs WHERE state NOT IN ('stopped','failed','interrupted') "
+                "AND id NOT IN (SELECT run_id FROM shadow_checkpoints)"
             ).fetchall()
             for run_id, raw in previous:
                 snapshot = json.loads(raw)
@@ -95,10 +109,76 @@ class ShadowStore:
     def connect(self):
         return sqlite3.connect(self.path, timeout=1)
 
-    def record_settings(self, snapshot: dict, options: dict[str, str]) -> None:
-        """Keep the effective settings with every subsequent snapshot of this run."""
-        self._settings[snapshot["strategy"]] = snapshot["id"], options.copy()
-        self.append(snapshot, "configuration", {"options": options})
+    @contextmanager
+    def restoring(self) -> Iterator[None]:
+        """Discard constructor events until the original account has been verified."""
+        with self._restoring.set(True):
+            yield
+
+    def record_settings(
+        self,
+        snapshot: dict,
+        options: dict[str, str],
+        checkpoint: Callable[[dict], str] | None = None,
+        *,
+        resumed: bool = False,
+    ) -> None:
+        """Commit the session's settings, account and private state together."""
+        run_id = snapshot["id"]
+        self._settings[snapshot["strategy"]] = run_id, options.copy()
+        if checkpoint:
+            self._checkpoints[run_id] = checkpoint
+        try:
+            self.append(
+                snapshot,
+                "resumed" if resumed else "configuration",
+                {"options": options},
+            )
+        except Exception:
+            self._checkpoints.pop(run_id, None)
+            self._settings.pop(snapshot["strategy"], None)
+            raise
+
+    def suspend(self, run: "PaperSession") -> None:
+        """Keep shutdown cleanup from recording a redemption or an operator stop."""
+        try:
+            snapshot = run.snapshot()
+            if run.id in self._checkpoints:
+                self.append(snapshot, "suspended", {"reason": "Dashboard shutdown"})
+            else:
+                self.interrupt(snapshot, "Strategy has no Shadow checkpoint support.")
+        finally:
+            self._suspended.add(run.id)
+            self._checkpoints.pop(run.id, None)
+
+    def interrupt(self, snapshot: dict, reason: str) -> None:
+        self.append(
+            {**snapshot, "state": "interrupted", "reason": reason},
+            "interrupted",
+            {"reason": reason},
+        )
+
+    def pending(self) -> list[dict]:
+        """Find active sessions independently of the UI's history limit."""
+        with closing(self.connect()) as conn:
+            return [
+                json.loads(row[0])
+                for row in conn.execute(
+                    "SELECT snapshot FROM shadow_runs JOIN shadow_checkpoints ON id=run_id "
+                    "WHERE state NOT IN ('stopped','failed','interrupted') ORDER BY started DESC"
+                )
+            ]
+
+    def recovery(self, strategy: str, run_id: str) -> tuple[dict, str | None]:
+        with closing(self.connect()) as conn:
+            row = conn.execute(
+                "SELECT snapshot, data FROM shadow_runs LEFT JOIN shadow_checkpoints ON id=run_id "
+                "WHERE json_extract(snapshot,'$.strategy')=? ORDER BY started DESC, shadow_runs.rowid DESC LIMIT 1",
+                (strategy,),
+            ).fetchone()
+        if not row or (snapshot := json.loads(row[0]))["id"] != run_id:
+            raise ValueError("Only the latest Shadow run for this strategy can resume")
+        return snapshot, row[1]
 
     def configured_snapshot(self, snapshot: dict) -> dict:
         settings = self._settings.get(snapshot.get("strategy"))
@@ -107,7 +187,13 @@ class ShadowStore:
         return snapshot
 
     def append(self, snapshot: dict, kind: str, payload: dict) -> None:
+        run_id = snapshot["id"]
+        if self._restoring.get() or run_id in self._suspended:
+            return
         snapshot = self.configured_snapshot(snapshot)
+        terminal = snapshot["state"] in {"failed", "stopped"}
+        checkpoint = self._checkpoints.get(run_id)
+        data = checkpoint(snapshot) if checkpoint and not terminal else None
         with closing(self.connect()) as conn, conn:
             conn.execute(
                 """
@@ -133,6 +219,16 @@ class ShadowStore:
                     else None,
                 ),
             )
+            if terminal:
+                conn.execute("DELETE FROM shadow_checkpoints WHERE run_id=?", (run_id,))
+            elif data is not None:
+                conn.execute(
+                    "INSERT INTO shadow_checkpoints VALUES (?,?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET data=excluded.data",
+                    (run_id, data),
+                )
+        if terminal:
+            self._checkpoints.pop(run_id, None)
 
     def runs(self, strategy: str | None = None) -> list[dict]:
         with closing(self.connect()) as conn:
@@ -141,7 +237,7 @@ class ShadowStore:
                 for row in conn.execute(
                     "SELECT snapshot FROM shadow_runs "
                     "WHERE ? IS NULL OR json_extract(snapshot,'$.strategy')=? "
-                    "ORDER BY started DESC LIMIT 30",
+                    "ORDER BY started DESC, rowid DESC LIMIT 30",
                     (strategy, strategy),
                 )
             ]
@@ -188,15 +284,18 @@ class ShadowStore:
             )
         return result
 
-    def backtests(self, strategy: str | None = None) -> list[dict]:
+    def backtests(
+        self, strategy: str | None = None, scenario: str | None = None
+    ) -> list[dict]:
         with closing(self.connect()) as conn:
             return [
                 json.loads(row[0])
                 for row in conn.execute(
                     "SELECT summary FROM backtest_results "
-                    "WHERE ? IS NULL OR json_extract(summary,'$.strategy')=? "
+                    "WHERE (? IS NULL OR json_extract(summary,'$.strategy')=?) "
+                    "AND (? IS NULL OR json_extract(summary,'$.scenario')=?) "
                     "ORDER BY created DESC LIMIT 30",
-                    (strategy, strategy),
+                    (strategy, strategy, scenario, scenario),
                 )
             ]
 
@@ -205,7 +304,55 @@ class ShadowStore:
             row = conn.execute(
                 "SELECT result FROM backtest_results WHERE id=?", (run_id,)
             ).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        report = json.loads(row[0])
+        if not report.get("curve") or not {"start", "end", "trades"} <= report.keys():
+            return report
+
+        # Repair old reports in the response only, preserving recorded values.
+        stats = report.get("performance")
+        if not stats and {"net", "wins"} <= report.keys():
+            report["performance"] = json.loads(dumps(performance(report)))
+        elif stats and any(
+            stats.get(key) is None
+            for key in ("sharpe", "annual_vol", "worst_day", "best_day", "worst_hour")
+        ):
+            for key, value in equity_risk(report).items():
+                if stats.get(key) is None:
+                    stats[key] = str(value) if value is not None else None
+        return report
+
+    def _report_metrics(self, run_id: str) -> dict:
+        report = self.backtest(run_id)
+        return report.get("performance", {}) if report else {}
+
+    def record_batch(self, batch: dict) -> None:
+        """Keep comparison outcomes, including stopped and unsuccessful variants."""
+        with closing(self.connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO backtest_batches VALUES (?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET summary=excluded.summary",
+                (batch["id"], batch["created"], batch["scenario"], dumps(batch)),
+            )
+
+    def batches(self, scenario: str) -> list[dict]:
+        with closing(self.connect()) as conn:
+            batches = [
+                json.loads(row[0])
+                for row in conn.execute(
+                    "SELECT summary FROM backtest_batches WHERE scenario=? "
+                    "ORDER BY created DESC, rowid DESC LIMIT 30",
+                    (scenario,),
+                )
+            ]
+        for batch in batches:
+            for item in batch["items"]:
+                if item["state"] == "completed" and "performance" not in item:
+                    metrics = self._legacy_metrics(item["id"])
+                    if metrics:
+                        item["performance"] = metrics.copy()
+        return batches
 
 
 @dataclass(frozen=True)
@@ -315,13 +462,14 @@ class Resting:
 
 
 class ShadowRun:
+    """Replay recorded decisions on historical quote and trade tapes."""
+
     def __init__(
         self,
         strategy: str,
         book: dict,
         store: ShadowStore,
         *,
-        capture: bool = False,
         clock=None,
     ) -> None:
         self.id = uuid.uuid4().hex
@@ -333,7 +481,7 @@ class ShadowRun:
         self.signals = PortfolioSignals(strategy)
         self.ledger = Ledger()
         self.state = "starting"
-        self.reason = "Loading Gate instrument metadata and warm-up bars"
+        self.reason = "Waiting for recorded instrument metadata"
         self.specs: dict[str, Contract] = {}
         self.fees: dict[str, FeeSnapshot] = {}
         self.funding_next: dict[str, int] = {}
@@ -344,16 +492,9 @@ class ShadowRun:
         self.unhedged_since = 0
         self.hedge_remaining: tuple[str, Decimal] | None = None
         self.flatten_unhedged = False
-        self.last_bar = self.started // 1000 // STEP * STEP
-        self.last_fee_poll = 0
-        self.last_funding_poll = 0
-        self.last_funding_schedule_poll = 0
         self.closed = False
         self.last_trade_id = {}
         self.quote_consumption = {}
-        self.tape = (
-            MarketTape(store.path.parent / "tapes" / self.id) if capture else None
-        )
         self.commit("created", {})
 
     def snapshot(self) -> dict:
@@ -397,74 +538,16 @@ class ShadowRun:
                 for symbol, snapshot in self.fees.items()
             },
             "resting": vars(self.resting) if self.resting else None,
-            "capture": self.tape.info() if self.tape else None,
+            "capture": None,
         }
 
     def commit(self, kind: str, payload: dict) -> None:
         self.store.append(self.snapshot(), kind, payload)
 
-    def capture(self, kind: str, payload: dict, at: int | None = None) -> None:
-        if self.tape:
-            self.tape.record(
-                {
-                    "kind": kind,
-                    "seen": at if at is not None else self.clock(),
-                    "payload": payload,
-                }
-            )
-
     def change(self, state: str, reason: str) -> None:
         if (state, reason) != (self.state, self.reason):
             self.state, self.reason = state, reason
             self.commit("state", {"state": state, "reason": reason})
-
-    async def prepare(self, gate: GateRest) -> None:
-        async def load(symbol):
-            return await asyncio.gather(
-                gate.contract(symbol), gate.candles(symbol, "15m", 120)
-            )
-
-        snapshots = await asyncio.gather(
-            *(load(symbol) for symbol in self.signals.symbols)
-        )
-        frames = {}
-        for symbol, (spec, candles) in zip(
-            self.signals.symbols, snapshots, strict=True
-        ):
-            self.specs[symbol] = Contract.parse(spec)
-            self.funding_next[symbol] = int(spec["funding_next_apply"])
-            self.funding_interval[symbol] = int(spec["funding_interval"])
-            if min(self.funding_next[symbol], self.funding_interval[symbol]) <= 0:
-                raise GateError(f"Gate funding schedule unavailable for {symbol}")
-            self.capture("setup", {"symbol": symbol, "contract": spec})
-            for row in candles:
-                if number(row["volume"]) and row["t"] + STEP <= self.last_bar:
-                    frames.setdefault(row["t"] + STEP, {})[symbol] = MarketBar(
-                        Decimal(row["o"]), Decimal(row["c"])
-                    )
-        for t, frame in sorted(frames.items()):
-            self.signals.close(t, frame, active=False, enabled=False)
-
-    async def refresh_fees(
-        self, gate: GateRest, credentials: Credentials | None
-    ) -> None:
-        if credentials is None:
-            return
-        for symbol in self.signals.symbols:
-            try:
-                rates = await gate.fees(symbol, credentials)
-                maker, taker = (
-                    number(rates.get("maker_fee")),
-                    number(rates.get("taker_fee")),
-                )
-                if maker is None or taker is None:
-                    raise GateError("Gate returned incomplete fee rates")
-                snapshot = FeeSnapshot(maker, taker, self.clock())
-                self.fees[symbol] = snapshot
-                self.commit("fee_snapshot", {"symbol": symbol, **vars(snapshot)})
-                self.capture("fees", {"symbol": symbol, **vars(snapshot)})
-            except (GateError, KeyError) as exc:
-                self.commit("fee_error", {"symbol": symbol, "error": str(exc)})
 
     async def refresh_funding_schedule(self, gate: GateRest) -> None:
         async def refresh(symbol: str) -> None:
@@ -483,7 +566,6 @@ class ShadowRun:
             if now < previous and previous != next_apply:
                 self.funding_next[symbol] = next_apply
                 payload = {"symbol": symbol, "next": next_apply, "interval": interval}
-                self.capture("funding_schedule", payload)
                 self.commit("funding_schedule", payload)
 
         await asyncio.gather(*(refresh(symbol) for symbol in self.funding_next))
@@ -520,10 +602,7 @@ class ShadowRun:
             ):
                 return
             rate = number(row.get("r"))
-            if self.funding_unpriced.get(symbol) != due:
-                self.funding_unpriced[symbol] = due
-                pending = {"symbol": symbol, "due": due}
-                self.capture("funding_unpriced", pending)
+            self.funding_unpriced[symbol] = due
             try:
                 marks = await gate.historical_candles(
                     symbol, "15m", due - STEP, due, mark=True
@@ -547,9 +626,6 @@ class ShadowRun:
                     "rate": rate,
                     "mark": mark,
                 }
-                self.capture(
-                    "funding", {**settlement, "next": self.funding_next[symbol]}
-                )
                 self.commit("funding", {**settlement, "cash": cash})
 
     def pending_funding(self, now: int) -> list[str]:
@@ -757,7 +833,6 @@ class ShadowRun:
             "reason": signal.reason,
             "targets": signal.notionals,
         }
-        self.capture("signal", {**details, "score": signal.score}, now)
         self.commit("signal", details)
         self.cancel_resting("Strategy changed target")
         reductions = {}
@@ -857,89 +932,7 @@ class ShadowRun:
                 self.change("degraded", "Rebalance incomplete · new entries paused")
                 return
 
-    async def run(self, gate: GateRest, credentials: Credentials | None) -> None:
-        recorder = asyncio.create_task(self.tape.capture()) if self.tape else None
-        try:
-            self.capture(
-                "start", {"strategy": self.strategy, "preflight_rebalance": True}
-            )
-            await self.prepare(gate)
-            self.last_funding_schedule_poll = self.clock()
-            while not self.closed:
-                now = self.clock()
-                if now - self.last_fee_poll >= FEE_POLL_MS:
-                    self.last_fee_poll = now
-                    await self.refresh_fees(gate, credentials)
-                if now - self.last_funding_schedule_poll >= FUNDING_SCHEDULE_POLL_MS:
-                    self.last_funding_schedule_poll = now
-                    await self.refresh_funding_schedule(gate)
-                if now - self.last_funding_poll >= 20_000:
-                    self.last_funding_poll = now
-                    await self.sync_funding(gate)
-                if self.closed:
-                    break
-                now = self.clock()
-                self.capture("clock", {}, now)
-                self.manage_unhedged(now)
-                blocked = self.coverage(now)
-                if self.resting and (blocked or now > self.resting.expires):
-                    self.cancel_resting(blocked or "Entry expired")
-                if not self.hedge_remaining:
-                    self.change(
-                        "degraded" if blocked else "running",
-                        blocked or "Gate market data · simulated orders",
-                    )
-                target = (now - BAR_GRACE_MS) // 1000 // STEP * STEP
-                if target > self.last_bar:
-                    await self.on_bar(gate, target)
-                await asyncio.sleep(1)
-        except (GateError, ValueError, KeyError, sqlite3.Error) as exc:
-            self.state, self.reason, self.closed = "failed", str(exc), True
-            LOG.warning("Shadow run %s stopped: %s", self.id, exc)
-            with suppress(sqlite3.Error):
-                self.commit("failed", {"reason": str(exc)})
-        finally:
-            if recorder:
-                self.tape.closing = True
-                await asyncio.shield(recorder)
-                with suppress(sqlite3.Error):
-                    self.commit("capture_closed", self.tape.info())
-
-    async def on_bar(self, gate: GateRest, target: int) -> None:
-        try:
-            rows = await asyncio.gather(
-                *(gate.candles(symbol, "15m", 3) for symbol in self.signals.symbols)
-            )
-        except GateError:
-            self.commit("bar_error", {"close": target})
-            self.last_bar = target
-            return
-        if self.closed:
-            return
-        now = self.clock()
-        self.last_bar = target
-        frame = {}
-        for symbol, candles in zip(self.signals.symbols, rows, strict=True):
-            for row in candles:
-                if row["t"] + STEP == target and number(row["volume"]):
-                    frame[symbol] = MarketBar(Decimal(row["o"]), Decimal(row["c"]))
-        blocked = self.coverage(now)
-        active = any(self.ledger.quantity.values())
-        signal = self.signals.close(
-            target,
-            frame,
-            active=active,
-            enabled=not (self.hedge_remaining or self.resting),
-        )
-        if signal and (not blocked or not signal.notionals):
-            self.execute(signal, now)
-        elif len(frame) != len(self.signals.symbols):
-            self.commit(
-                "skip", {"close": target, "reason": "Missing synchronized candle"}
-            )
-
     def stop(self) -> None:
-        self.capture("stop", {})
         self.closed = True
         self.cancel_resting("Operator stopped the run")
         self.change("stopped", "Simulated positions recorded at stop")

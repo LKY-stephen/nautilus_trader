@@ -5,3 +5,14 @@
 !gate_dashboard/static/*.html
 !gate_dashboard/static/*.js
 !shared_data/*.py
+!Cargo.toml
+!Cargo.lock
+!crates/**/Cargo.toml
+!crates/**/*.rs
+!gate_dashboard/native/Cargo.toml
+!gate_dashboard/native/Cargo.lock
+!gate_dashboard/native/src/*.rs
+!gate_dashboard/native/*.py
+!gate_dashboard/strategies/dashboard.toml
+!gate_dashboard/strategies/*.py
+!python/nautilus_trader/**/*.py

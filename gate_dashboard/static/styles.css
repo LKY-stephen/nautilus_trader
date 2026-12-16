@@ -465,6 +465,19 @@ select {
 .connection-card {
   display: block;
 }
+#node-market {
+  margin-top: 14px;
+}
+#node-market label {
+  flex: 1 1 140px;
+}
+#node-market label:last-of-type {
+  flex-basis: 275px;
+}
+#node-market input {
+  min-width: 0;
+  width: 100%;
+}
 .connection-card .detail-list {
   padding: 14px 0 0;
 }
@@ -605,6 +618,239 @@ select {
 #performance h2 {
   padding: 18px 18px 0;
 }
+#research-history {
+  margin-bottom: 14px;
+}
+#research-history .panel-header {
+  flex-wrap: wrap;
+}
+#research-history .panel-header label {
+  min-width: 0;
+  width: min(100%, 360px);
+}
+#comparison .table-scroll {
+  max-height: 340px;
+  overscroll-behavior: contain;
+}
+#comparison thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+#comparison :is(th, td) {
+  padding-inline: 12px;
+}
+#comparison :is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  box-shadow: 1px 0 var(--line);
+}
+:where(#comparison-table) tr {
+  background: var(--panel);
+}
+#comparison-table td:first-child {
+  background: inherit;
+  max-width: min(340px, 50vw);
+  min-width: min(180px, 50vw);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#comparison :is(th, td):nth-child(n + 3) {
+  text-align: right;
+}
+#comparison-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 13px 18px;
+  gap: 10px;
+  border-top: 1px solid var(--line);
+  width: 100%;
+}
+#comparison-strategy {
+  max-width: min(100%, 490px);
+  flex: 1 1 220px;
+  min-width: 0;
+  color: var(--accent);
+}
+.run-state {
+  display: block;
+  color: var(--muted);
+  text-transform: capitalize;
+}
+.run-state.completed {
+  color: var(--good);
+}
+.run-state.failed {
+  color: var(--red);
+}
+.run-state.running {
+  color: var(--accent);
+}
+.comparison-settings {
+  display: block;
+  font-weight: 400;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.run-state .stop-triggered {
+  color: #ffd88b;
+  width: auto;
+}
+.run-state small {
+  display: block;
+  white-space: normal;
+  text-transform: none;
+  margin-top: 4px;
+  font:
+    12px/1.45 system-ui,
+    sans-serif;
+  width: 220px;
+  overflow-wrap: anywhere;
+}
+.clickable {
+  cursor: pointer;
+}
+.clickable:hover {
+  background: #222a2c;
+}
+.clickable.selected {
+  background: #242e25;
+  box-shadow: inset 3px 0 var(--accent);
+}
+.result-link,
+.trade-toggle {
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+.result-link[aria-pressed="true"],
+.trade-toggle[aria-expanded="true"] {
+  color: var(--accent);
+}
+.trade-toggle::before {
+  content: "";
+  border-right: 1.5px solid var(--accent);
+  border-bottom: 1.5px solid var(--accent);
+  width: 6px;
+  height: 6px;
+  margin: 0 11px 2px 0;
+  display: inline-block;
+  transform: rotate(-45deg);
+}
+.trade-toggle[aria-expanded="true"]::before {
+  transform: rotate(45deg);
+}
+#research .table-panel .table-scroll {
+  container-type: inline-size;
+}
+.trade-details > td {
+  padding: 0;
+  white-space: normal;
+  background: #111617;
+}
+.trade-inspector {
+  position: sticky;
+  left: 0;
+  width: 100cqi;
+  padding: 18px;
+  font-size: 12px;
+  font-weight: 400;
+}
+.trade-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 28px;
+  margin: 0 0 16px;
+}
+.trade-facts div {
+  min-width: 0;
+}
+.trade-facts dt,
+.position-panel p {
+  color: var(--muted);
+}
+.trade-facts dd {
+  font: 12px var(--mono);
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+.position-panels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 295px), 1fr));
+  gap: 12px;
+}
+.position-panel {
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.position-panel h3 {
+  font-size: 13px;
+  margin: 0 0 5px;
+}
+.position-panel h3 span {
+  float: right;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.position-list {
+  max-height: 338px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  margin-top: 8px;
+  padding-right: 6px;
+}
+.position-note {
+  display: block;
+  margin-top: 13px;
+}
+.holding {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px 10px;
+  font: 12px var(--mono);
+  overflow-wrap: anywhere;
+  margin-top: 12px;
+}
+.holding strong span {
+  margin-left: 10px;
+  font-weight: 400;
+}
+.holding small {
+  color: var(--muted);
+  grid-column: 1 / -1;
+  font-size: 11px;
+}
+.weight-track {
+  grid-column: 1 / -1;
+  height: 4px;
+  background: #30393c;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.weight-track div {
+  background: currentColor;
+  height: 100%;
+  color: var(--accent);
+}
+.weight-track .down {
+  color: var(--red);
+}
+.accounting-note {
+  padding: 0 18px 16px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 #more-trades {
   margin: 12px 18px;
 }
@@ -656,6 +902,7 @@ select {
     flex-basis: 100%;
   }
   #run-backtest,
+  #shadow-resume,
   #shadow-start {
     flex: 1;
   }
@@ -960,6 +1207,65 @@ dialog select {
 }
 .parameters:disabled {
   opacity: 0.7;
+}
+.comparison-parameters {
+  width: 100%;
+  min-width: 0;
+}
+.parameter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr));
+  gap: 14px;
+  align-items: end;
+}
+.parameter-grid label {
+  max-width: none;
+}
+.parameter-grid input::placeholder {
+  color: var(--muted);
+}
+.parameter-footer {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.parameter-footer button {
+  padding: 5px 10px;
+  font-size: 11px;
+  min-height: 30px;
+}
+.comparison-parameters details {
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.comparison-parameters summary {
+  padding: 12px 0;
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.comparison-parameters summary::marker {
+  color: var(--accent);
+}
+.comparison-parameters details > .parameter-grid,
+.comparison-parameters details > p {
+  margin: 2px 0 16px;
+}
+.variant-parameters {
+  padding: 0 14px;
+  background: #14191a;
+}
+.variant-parameters summary span {
+  display: inline-block;
+  margin-left: 14px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.variant-parameters[open] summary {
+  color: var(--accent);
 }
 .trend-details,
 #shadow-settings,

@@ -19,6 +19,7 @@ from nautilus_trader.model import (
     ClientOrderId,
     Currency,
     FillReport,
+    InstrumentId,
     LiquiditySide,
     Money,
     OmsType,
@@ -45,6 +46,7 @@ from .gate import (
     testnet_notifications,
     timestamp_ms,
 )
+from .instruments import instrument_id
 from .nautilus_node import (
     BY_SYMBOL,
     VENUE,
@@ -52,6 +54,7 @@ from .nautilus_node import (
     GateDataConfig,
     GateDataFactory,
 )
+from .products import GateProduct
 from .testnet_journal import JournalConflict, OrderJournal
 
 LOG = logging.getLogger(__name__)
@@ -88,12 +91,28 @@ def ts_ns(raw, default: int) -> int:
     return timestamp_ms(raw) * 1_000_000 or default
 
 
-def profile_balance(row: dict) -> AccountBalance:
-    one_way = row.get("position_mode") == "single" or (
-        row.get("position_mode") is None
-        and row.get("in_dual_mode") is False
-        and not row.get("enable_new_dual_mode")
-        and not row.get("enable_dual_plus")
+def _report_instrument(symbol: str) -> InstrumentId:
+    if symbol in TEST_SYMBOLS:
+        return BY_SYMBOL[symbol]
+    product = GateProduct.OPTIONS if "-" in symbol else GateProduct.DELIVERY
+    try:
+        return instrument_id(product, symbol)
+    except ValueError as e:
+        raise GateError("Unexpected Gate testnet contract") from e
+
+
+def profile_balance(
+    row: dict, product: GateProduct = GateProduct.FUTURES
+) -> AccountBalance:
+    one_way = (
+        product == GateProduct.OPTIONS
+        or row.get("position_mode") == "single"
+        or (
+            row.get("position_mode") is None
+            and row.get("in_dual_mode") is False
+            and not row.get("enable_new_dual_mode")
+            and not row.get("enable_dual_plus")
+        )
     )
     if (
         row.get("currency", "").upper() != "USDT"
@@ -122,8 +141,18 @@ class GateExecutionConfig(ExecutionClientConfig):
         journal: str,
         max_notional: Decimal,
         user_id: str | None = None,
+        product: str = GateProduct.FUTURES,
         **kwargs,
     ) -> None:
+        self.product = GateProduct(product)
+        if self.product.price_only:
+            raise ValueError(
+                "Use simulated execution for Gate stock and CFD instruments"
+            )
+        if user_id and self.product != GateProduct.FUTURES:
+            raise ValueError(
+                "Gate private futures notifications require a perpetual account"
+            )
         self.account_tag = account_tag
         self.journal = journal
         self.max_notional = max_notional
@@ -133,9 +162,16 @@ class GateExecutionConfig(ExecutionClientConfig):
 class GateExecutionClient(ExecutionClient):
     """Use authoritative REST order and fill reports for a test-only adapter."""
 
-    def __init__(self, *, credentials: Credentials, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        credentials: Credentials,
+        symbols: tuple[str, ...] | None = None,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self.credentials = credentials
+        self.symbols = symbols
         self.account_key = str(self.account_id)
         self.rest = None
         self.http = None
@@ -162,8 +198,17 @@ class GateExecutionClient(ExecutionClient):
         self.poll_lock = asyncio.Lock()
         self.wake = asyncio.Event()
         self.http = httpx.AsyncClient(timeout=10, follow_redirects=False)
-        self.rest = GateTestnet(self.http, self.credentials)
         try:
+            self.rest = GateTestnet(
+                self.http,
+                self.credentials,
+                product=self.config.product,
+                symbols=self.symbols,
+            )
+            if not set(self.tracked.values()) <= self.rest.symbols:
+                raise GateError(
+                    "Include the outstanding Gate contracts before reconnecting"
+                )
             await self._snapshot()
             self.ready = not (self.tracked or self.journal.unresolved(self.account_key))
             self.poller = asyncio.create_task(self._poll(), name="gate-testnet-orders")
@@ -199,12 +244,12 @@ class GateExecutionClient(ExecutionClient):
             LOG.error("Gate testnet reconciliation stopped: %s", error)
 
     async def _snapshot(self) -> None:
-        balance = profile_balance(await self.gate.account())
+        balance = profile_balance(await self.gate.account(), self.gate.product)
         self.generate_account_state([balance], [], True, self.clock.timestamp_ns())
 
-    def _symbol(self, instrument_id) -> str:
-        for symbol in TEST_SYMBOLS:
-            if BY_SYMBOL[symbol] == instrument_id:
+    def _symbol(self, identifier: InstrumentId) -> str:
+        for symbol in self.gate.symbols:
+            if instrument_id(self.gate.product, symbol) == identifier:
                 return symbol
         raise GateError("Execution supports allowlisted USDT testnet instruments")
 
@@ -218,8 +263,6 @@ class GateExecutionClient(ExecutionClient):
 
     def order_report(self, row: dict) -> OrderStatusReport:
         symbol = row["contract"]
-        if symbol not in TEST_SYMBOLS:
-            raise GateError(f"Unexpected testnet order for {symbol}")
         size, left, price = (
             decimal_field(row, key) for key in ("size", "left", "price")
         )
@@ -243,7 +286,7 @@ class GateExecutionClient(ExecutionClient):
         now = self.clock.timestamp_ns()
         return OrderStatusReport(
             self.account_id,
-            BY_SYMBOL[symbol],
+            _report_instrument(symbol),
             VenueOrderId(str(row["id"])),
             OrderSide.BUY if size > 0 else OrderSide.SELL,
             OrderType.LIMIT if price else OrderType.MARKET,
@@ -269,8 +312,6 @@ class GateExecutionClient(ExecutionClient):
 
     def fill_report(self, row: dict) -> FillReport:
         symbol = row["contract"]
-        if symbol not in TEST_SYMBOLS:
-            raise GateError(f"Unexpected testnet fill for {symbol}")
         size, price, fee = (decimal_field(row, key) for key in ("size", "price", "fee"))
         role = row.get("role")
         if (
@@ -283,7 +324,7 @@ class GateExecutionClient(ExecutionClient):
         now = self.clock.timestamp_ns()
         return FillReport(
             self.account_id,
-            BY_SYMBOL[symbol],
+            _report_instrument(symbol),
             VenueOrderId(str(row["order_id"])),
             TradeId(str(row["id"])),
             OrderSide.BUY if size > 0 else OrderSide.SELL,
@@ -300,7 +341,7 @@ class GateExecutionClient(ExecutionClient):
         symbol = row["contract"]
         size = decimal_field(row, "size")
         mode = row.get("mode")
-        if symbol not in TEST_SYMBOLS or mode not in {None, "single"}:
+        if mode not in {None, "single"}:
             raise GateError("Unsupported Gate testnet position")
         now = self.clock.timestamp_ns()
         side = (
@@ -312,7 +353,7 @@ class GateExecutionClient(ExecutionClient):
         )
         return PositionStatusReport(
             self.account_id,
-            BY_SYMBOL[symbol],
+            _report_instrument(symbol),
             side,
             as_quantity(size),
             ts_ns(row.get("update_time"), now),
@@ -343,6 +384,14 @@ class GateExecutionClient(ExecutionClient):
         if cumulative:
             for item in await self.gate.fills(row["contract"], order_id):
                 fill = self.fill_report(item)
+                if (
+                    fill.instrument_id != report.instrument_id
+                    or fill.venue_order_id != report.venue_order_id
+                    or fill.order_side != report.order_side
+                ):
+                    raise GateError(
+                        "Gate fill disagrees with the order identity or side"
+                    )
                 trade_id = str(fill.trade_id)
                 earlier = fills.get(trade_id)
                 if earlier and (
@@ -645,7 +694,7 @@ class GateExecutionClient(ExecutionClient):
             self.position_report(row)
             for row in await self.gate.positions()
             if (symbol is None or row.get("contract") == symbol)
-            and (row.get("contract") in TEST_SYMBOLS or decimal_field(row, "size"))
+            and (row.get("contract") in self.gate.symbols or decimal_field(row, "size"))
         ]
 
 
@@ -654,10 +703,16 @@ def in_window(value: int, start: int | None, end: int | None) -> bool:
 
 
 class GateExecutionFactory(ExecutionClientFactory):
-    def __init__(self, credentials: Credentials) -> None:
+    def __init__(
+        self, credentials: Credentials, symbols: tuple[str, ...] | None = None
+    ) -> None:
         self.credentials = credentials
+        self.symbols = symbols
 
     def create(self, *, name, config, cache, clock, trader_id) -> GateExecutionClient:
+        tag = config.account_tag
+        if config.product != GateProduct.FUTURES:
+            tag = f"{tag}-{config.product.upper()}"
         return GateExecutionClient(
             name=name,
             config=config,
@@ -665,11 +720,12 @@ class GateExecutionFactory(ExecutionClientFactory):
             clock=clock,
             trader_id=trader_id,
             venue=VENUE,
-            account_id=AccountId(f"GATE_IO-{config.account_tag}"),
+            account_id=AccountId(f"GATE_IO-{tag}"),
             account_type=AccountType.MARGIN,
             oms_type=OmsType.NETTING,
             base_currency=USDT,
             credentials=self.credentials,
+            symbols=self.symbols,
         )
 
 
@@ -687,12 +743,14 @@ def build_testnet_node(
         .add_data_client(
             "GATE_IO",
             GateDataFactory,
-            GateDataConfig(testnet=True, symbols=symbols),
+            GateDataConfig(testnet=True, symbols=symbols, product=config.product),
             route,
         )
-        .add_exec_client("GATE_IO", GateExecutionFactory(credentials), config, route)
+        .add_exec_client(
+            "GATE_IO", GateExecutionFactory(credentials, symbols), config, route
+        )
         .with_reconciliation(True)
         .build()
     )
-    node.add_actor(FeedMonitor(symbols))
+    node.add_actor(FeedMonitor(symbols, product=config.product))
     return node

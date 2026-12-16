@@ -196,8 +196,8 @@
               <div class="eyebrow">HISTORICAL SIMULATION</div>
               <h1>Backtest</h1>
               <p>
-                Replay a scenario using local history. Missing data is saved for
-                future runs.
+                Choose a window and configure shared or individual strategy
+                settings.
               </p>
             </div>
             <a class="button secondary" href="#strategies">Manage strategies</a>
@@ -205,14 +205,14 @@
           <article class="panel setup run-setup">
             <form id="backtest-form">
               <label
-                >Strategy<select id="research-strategy" required>
-                  <option value="">Select a strategy</option>
-                  <!-- Backtest options -->
+                >Scenario<select id="research-scenario">
+                  <!-- Scenarios -->
                 </select></label
               >
               <label
-                >Scenario<select id="research-scenario">
-                  <!-- Scenarios -->
+                >Strategies<select id="research-strategy" required>
+                  <option value="*">All strategies</option>
+                  <!-- Backtest options -->
                 </select></label
               >
               <fieldset id="research-parameters" class="parameters" hidden>
@@ -239,15 +239,53 @@
             </form>
             <p id="research-window"></p>
           </article>
-          <div class="panel setup">
-            <label
-              >Completed runs<select id="backtest-history">
-                <option value="">Select a completed run</option>
-              </select></label
-            >
-          </div>
+          <article class="panel" id="research-history">
+            <header class="panel-header">
+              <div>
+                <h2 id="history-title">Strategy comparison</h2>
+                <p id="comparison-progress" role="status"></p>
+              </div>
+              <label
+                ><span id="history-label">Saved comparisons</span>
+                <select id="backtest-history">
+                  <option value="">Select a completed run</option>
+                </select></label
+              >
+            </header>
+            <div id="comparison" hidden>
+              <div class="table-scroll">
+                <table aria-label="Strategy comparison">
+                  <thead>
+                    <tr>
+                      <th>Strategy</th>
+                      <th>Status</th>
+                      <th>Net P&amp;L · USDT</th>
+                      <th>Return</th>
+                      <th>Sharpe ratio</th>
+                      <th>Annual volatility</th>
+                      <th>Max drawdown</th>
+                      <th>Worst day</th>
+                      <th>Best day</th>
+                      <th>APY</th>
+                      <th>Win rate</th>
+                      <th>Profit factor</th>
+                      <th>Trades</th>
+                    </tr>
+                  </thead>
+                  <tbody id="comparison-table"></tbody>
+                </table>
+              </div>
+              <label id="comparison-choice" hidden>
+                Show details for
+                <select
+                  id="comparison-strategy"
+                  aria-controls="research-results"
+                ></select>
+              </label>
+            </div>
+          </article>
           <div id="research-status" role="status" class="callout">
-            Choose a strategy and a scenario, then run the backtest.
+            Choose a scenario to compare the strategies in your library.
           </div>
           <div id="research-results" hidden>
             <div class="metrics" id="result-cards"></div>
@@ -296,16 +334,21 @@
                 <div>
                   <h2>Trade history</h2>
                   <p id="trade-count">Simulated fills · USDT settlement</p>
+                  <p>
+                    Expand a trade to inspect fills and positions after each
+                    action.
+                  </p>
                 </div>
                 <button class="button secondary" id="download-backtest">
                   Download JSON
                 </button>
               </header>
+              <p id="trade-accounting" class="accounting-note" hidden></p>
               <div class="table-scroll">
                 <table>
                   <thead>
                     <tr>
-                      <th>Exit time</th>
+                      <th>Exit time · UTC</th>
                       <th>Contract</th>
                       <th>Side</th>
                       <th>Exit reason</th>
@@ -358,6 +401,14 @@
                   disabled
                 >
                   Start shadow
+                </button>
+                <button
+                  class="button primary"
+                  id="shadow-resume"
+                  type="button"
+                  hidden
+                >
+                  Resume shadow
                 </button>
                 <button
                   class="button secondary"
@@ -461,10 +512,45 @@
               <div>
                 <h2>Nautilus market-data node</h2>
                 <p>
-                  Gate instruments, quotes, trades, marks, and indicative
-                  funding
+                  Public Gate quotes. Crypto derivatives also provide trades and
+                  marks. Only perpetuals provide funding.
                 </p>
               </div>
+              <form id="node-market">
+                <label
+                  >Market
+                  <select id="node-product">
+                    <option value="futures">Perpetual futures</option>
+                    <option value="delivery">Delivery futures</option>
+                    <option value="options">Crypto options</option>
+                    <option value="stock_options">Stock options</option>
+                    <option value="tradfi">TradFi CFDs</option>
+                    <option value="tradfi_spot">TradFi stocks</option>
+                  </select>
+                </label>
+                <label id="node-underlying-label" hidden
+                  >Underlying
+                  <input
+                    id="node-underlying"
+                    maxlength="64"
+                    autocomplete="off"
+                  />
+                </label>
+                <label
+                  >Gate symbol
+                  <input
+                    id="node-symbol"
+                    list="node-symbols"
+                    maxlength="120"
+                    autocomplete="off"
+                    placeholder="All configured perpetuals"
+                  />
+                  <datalist id="node-symbols"></datalist>
+                </label>
+                <button class="button secondary" id="node-lookup" type="submit">
+                  Find symbols
+                </button>
+              </form>
               <dl class="detail-list" id="node-details"></dl>
               <div class="actions">
                 <button class="button primary" id="node-start">

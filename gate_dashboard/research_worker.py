@@ -3,23 +3,53 @@
 import asyncio
 import contextlib
 import json
-import os
+import logging
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gate import GateError
-from .scenarios import SCENARIOS
+from .gate import GateError, current_ms
+from .native import manager, worker_environment
+from .scenarios import NATIVE_SCENARIOS
 from .shadow import ShadowStore
+
+LOG = logging.getLogger(__name__)
 
 
 class BacktestBusy(ValueError):
     """The worker is already executing a different strategy or window."""
 
 
+@dataclass(frozen=True)
+class BacktestSpec:
+    strategy: str
+    package: str
+    root: Path | None
+    options: dict[str, str]
+
+    def arguments(self, period: str) -> tuple[str, ...]:
+        source = (
+            ("--strategy-root", str(self.root))
+            if self.root is not None
+            else ("--uploaded",)
+        )
+        return (
+            self.strategy,
+            period,
+            *source,
+            "--package",
+            self.package,
+            "--options",
+            json.dumps(self.options, sort_keys=True),
+        )
+
+
 @dataclass
 class BacktestJob:
     config: tuple[str, ...]
+    batch: dict | None = None
+    queue: object | None = None
     task: asyncio.Task | None = None
     process: asyncio.subprocess.Process | None = None
     canceled: bool = False
@@ -32,12 +62,23 @@ class ResearchWorker:
         self.state = "idle"
 
     def status(self) -> dict:
-        return {
+        active = self.job and not self.job.task.done()
+        batch = self.job.batch if active else None
+        status = {
             "state": self.state,
-            "strategy": self.job.config[0]
-            if self.job and not self.job.task.done()
-            else None,
+            "strategy": self.job.config[0] if active else None,
         }
+        if batch:
+            status.update(
+                batch_id=batch["id"],
+                scenario=batch["scenario"],
+                queued=[
+                    item["strategy"]
+                    for item in batch["items"]
+                    if item["state"] == "queued"
+                ],
+            )
+        return status
 
     async def run(
         self,
@@ -48,20 +89,11 @@ class ResearchWorker:
         package: str,
         options: dict[str, str] | None = None,
     ) -> dict:
-        if period not in SCENARIOS:
+        if period not in NATIVE_SCENARIOS:
             raise ValueError("Unknown backtest scenario")
-        source = ("--strategy-root", str(root)) if root is not None else ("--uploaded",)
-        config = (
-            strategy,
-            period,
-            *source,
-            "--package",
-            package,
-            "--options",
-            json.dumps(options or {}, sort_keys=True),
-        )
+        config = BacktestSpec(strategy, package, root, options or {}).arguments(period)
         if self.job and not self.job.task.done():
-            if self.job.config != config:
+            if self.job.batch or self.job.config != config:
                 raise BacktestBusy("A different backtest is running")
         else:
             job = self.job = BacktestJob(config)
@@ -69,6 +101,77 @@ class ResearchWorker:
             task = job.task = asyncio.create_task(self._run(job))
             task.add_done_callback(self._observe)
         return await asyncio.shield(self.job.task)
+
+    def start_batch(self, period: str, plans: list[tuple[BacktestSpec, str]]) -> dict:
+        """Reserve the worker for one scenario, including gaps between subprocesses."""
+        if self.job and not self.job.task.done():
+            raise BacktestBusy("A different backtest is running")
+        if period not in NATIVE_SCENARIOS or not plans:
+            raise ValueError("Choose a scenario with at least one backtest strategy")
+        configs = [
+            (spec.arguments(period), label, spec.options) for spec, label in plans
+        ]
+        queue = manager().Comparison(uuid.uuid4().hex, current_ms(), period, configs)
+        job = self.job = BacktestJob(configs[0][0], batch=queue.snapshot(), queue=queue)
+        self.state = "starting"
+        job.task = asyncio.create_task(self._run_batch(job))
+        job.task.add_done_callback(self._observe)
+        return job.batch
+
+    async def batches(self, period: str) -> list[dict]:
+        saved = await asyncio.to_thread(self.store.batches, period)
+        # Include the latest run even during the handoff to persistent storage.
+        current = self.job.batch if self.job else None
+        for row in saved:
+            if row["state"] == "running" and (
+                not current or row["id"] != current["id"]
+            ):
+                # A new manager never resumes work from an earlier process.
+                row["state"] = "interrupted"
+                for item in row["items"]:
+                    if item["state"] in {"running", "queued"}:
+                        item["state"] = "interrupted"
+        if current and current["scenario"] == period:
+            return [current, *(row for row in saved if row["id"] != current["id"])]
+        return saved
+
+    async def _run_batch(self, job: BacktestJob) -> None:
+        queue = job.queue
+        while config := queue.next_run():
+            job.config = tuple(config)
+            job.batch = queue.snapshot()
+            self.state = "starting"
+            await self._checkpoint(job.batch)
+            if job.canceled:
+                queue.stopped()
+                break
+            try:
+                queue.complete(await self._run(job))
+            except BacktestBusy:
+                queue.stopped()
+            except (GateError, ValueError, OSError) as exc:
+                queue.fail(str(exc) or type(exc).__name__)
+            except Exception:
+                LOG.exception("Backtest failed for %s", config[0])
+                queue.fail("Unexpected backtest failure")
+            finally:
+                job.process = None
+        batch = job.batch = queue.snapshot()
+        self.state = "stopping" if job.canceled else "running"
+        await self._checkpoint(batch)
+        self.state = batch["state"]
+
+    async def _checkpoint(self, batch: dict) -> None:
+        try:
+            await asyncio.to_thread(self.store.record_batch, batch)
+        except Exception:
+            LOG.exception("Failed to save backtest comparison")
+            batch["error"] = "Comparison could not be saved. Check individual runs."
+            batch["state"] = self.state = "failed"
+            for item in batch["items"]:
+                if item["state"] in {"running", "queued"}:
+                    item["state"] = "stopped"
+            raise
 
     @staticmethod
     def _observe(task: asyncio.Task) -> None:
@@ -79,6 +182,9 @@ class ResearchWorker:
         job = self.job
         if job and not job.task.done():
             job.canceled = True
+            if job.queue is not None:
+                job.queue.stop()
+                job.batch = job.queue.snapshot()
             self.state = "stopping"
             if job.process and job.process.returncode is None:
                 self._terminate(job.process)
@@ -93,11 +199,7 @@ class ResearchWorker:
                 process.terminate()
 
     async def _run(self, job: BacktestJob) -> dict:
-        env = {
-            name: value
-            for name, value in os.environ.items()
-            if not name.startswith("GATE_")
-        }
+        env = worker_environment()
         try:
             job.process = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -128,9 +230,10 @@ class ResearchWorker:
                 raise ValueError(message["invalid"])
             if "error" in message:
                 raise GateError(message["error"])
-            result = await asyncio.to_thread(
-                self.store.record_backtest, message["result"]
-            )
+            report = message["result"]
+            if job.batch:
+                report["batch_id"] = job.batch["id"]
+            result = await asyncio.to_thread(self.store.record_backtest, report)
             self.state = "completed"
             return result
         except TimeoutError as exc:

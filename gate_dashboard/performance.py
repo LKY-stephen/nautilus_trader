@@ -1,12 +1,18 @@
 """Compute comparable account statistics on fee-inclusive backtest equity."""
 
-from decimal import Decimal
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 from statistics import mean
+from typing import TYPE_CHECKING
 
 from nautilus_trader.analysis import ReturnsVolatility, SharpeRatio
 
-from .portfolio import DAY, HOUR, ZERO
+from .execution import DAY, HOUR, ZERO
+
+if TYPE_CHECKING:
+    from .strategy_imports import BacktestRequest
 
 
 def _initial_cash_end(result: dict, capital: Decimal) -> int:
@@ -137,4 +143,154 @@ def performance(result: dict) -> dict:
         "stress_return": Decimal(result["stress_net"]) / capital
         if result.get("stress_net") is not None
         else None,
+    }
+
+
+def _amount(value: object) -> Decimal:
+    if not isinstance(value, (str, int, Decimal)) or isinstance(value, bool):
+        raise TypeError("Use decimal strings, Decimal or integers for backtest amounts")
+    try:
+        amount = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("Invalid backtest amount") from exc
+    if not amount.is_finite():
+        raise ValueError("Expected a finite backtest amount")
+    return amount
+
+
+def _check_positions(snapshots: list, request: BacktestRequest) -> None:
+    """Validate complete post-action books, including explicit empty books."""
+    if not isinstance(snapshots, list):
+        raise TypeError("Expected a list of position snapshots")
+    previous = request.start - 1
+    for snapshot in snapshots:
+        if (
+            not isinstance(snapshot, dict)
+            or type(snapshot.get("t")) is not int
+            or not previous < snapshot["t"] <= request.end
+            or not isinstance(snapshot.get("positions"), list)
+        ):
+            raise ValueError("Expected ordered position snapshots in UTC seconds")
+        previous = snapshot["t"]
+        for row in snapshot["positions"]:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("symbol"), str)
+                or not row["symbol"]
+                or not ("quantity" in row or "weight" in row)
+            ):
+                raise ValueError(
+                    "Expected position symbol and signed quantity or weight"
+                )
+            for field in ("quantity", "weight"):
+                if field in row:
+                    _amount(row[field])
+            if "price" in row and _amount(row["price"]) <= 0:
+                raise ValueError("Expected a positive position price")
+
+
+def report(result: dict, request: BacktestRequest, name: str) -> dict:
+    if not isinstance(result, dict):
+        raise TypeError("Expected a backtest result dictionary")
+    curve, trades = result.get("curve"), result.get("trades")
+    if not isinstance(curve, list) or not curve or not isinstance(trades, list):
+        raise ValueError("Expected a nonempty equity curve and a trade list")
+
+    previous = request.start - 1
+    peak = drawdown = Decimal(0)
+    for point in curve:
+        if not isinstance(point, dict) or type(point.get("t")) is not int:
+            raise ValueError("Expected UTC seconds in the equity curve")
+        if not previous < point["t"] <= request.end:
+            raise ValueError(
+                "Equity points must be in order within the requested period"
+            )
+        previous = point["t"]
+        equity = _amount(point.get("c"))
+        peak = max(peak, equity)
+        if peak <= 0:
+            raise ValueError("Expected positive starting equity")
+        drawdown = max(drawdown, (peak - equity) / peak)
+    if curve[0]["t"] != request.start or previous != request.end:
+        raise ValueError("Equity curve must cover the entire requested period")
+
+    if "position_snapshots" in result:
+        _check_positions(result["position_snapshots"], request)
+
+    commission = funding = realized = Decimal(0)
+    wins = 0
+    for trade in trades:
+        if (
+            not isinstance(trade, dict)
+            or not all(
+                isinstance(trade.get(k), str) for k in ("symbol", "side", "reason")
+            )
+            or type(trade.get("opened")) is not int
+            or type(trade.get("closed")) is not int
+            or not request.start <= trade["opened"] <= trade["closed"] <= request.end
+        ):
+            raise ValueError("Invalid trade or trade outside the requested period")
+        commission += _amount(trade.get("fee"))
+        funding += _amount(trade.get("funding"))
+        value = _amount(trade.get("net"))
+        realized += value
+        wins += value > 0
+        if "volume" in trade and _amount(trade["volume"]) < 0:
+            raise ValueError("Expected nonnegative traded volume")
+
+    net = equity - _amount(curve[0]["c"])
+    if abs(realized - net) > Decimal("0.00000001"):
+        raise ValueError("Closed trade P&L does not reconcile with ending equity")
+    for key in ("stress_net", "taker_rate", "slippage_rate"):
+        if result.get(key) is not None:
+            _amount(result[key])
+
+    if result.get("report_version") == 2:
+        # Drawdown uses every closed candle. Store only the hourly display series.
+        result = {
+            **result,
+            "curve": [
+                point
+                for point in curve
+                if point["t"] in (request.start, request.end) or point["t"] % HOUR == 0
+            ],
+        }
+        if "first_eligible_open" in result:
+            result.update(_breakdown(result, request.start, request.end))
+    return {
+        **result,
+        "strategy": request.variant,
+        "symbol": name,
+        "start": request.start,
+        "end": request.end,
+        "options": request.options,
+        "net": net,
+        "drawdown": drawdown,
+        "commission": commission,
+        "funding": funding,
+        "trade_count": len(trades),
+        "wins": wins,
+    }
+
+
+def _breakdown(result: dict, start: int, end: int) -> dict:
+    trades = result["trades"]
+
+    def totals(items):
+        return {
+            field: str(sum(Decimal(item[field]) for item in items))
+            for field in ("gross", "fee", "funding", "net")
+        }
+
+    names = result.get("manifest", {row["symbol"] for row in trades})
+    holdout = None
+    if end - start == 90 * DAY:
+        recent = [row for row in trades if row["opened"] >= end - 30 * DAY]
+        holdout = {**totals(recent), "trades": len(recent)}
+    return {
+        "instruments": {
+            symbol: totals([row for row in trades if row["symbol"] == symbol])
+            for symbol in sorted(names)
+        },
+        "holdout": holdout,
     }

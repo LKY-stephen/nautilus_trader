@@ -43,7 +43,7 @@ from .native import worker_environment
 from .products import GateProduct
 from .research_worker import BacktestBusy, BacktestSpec, ResearchWorker
 from .scenarios import END, NATIVE_SCENARIOS, SCENARIOS
-from .settings import credentials_for, read_settings
+from .settings import GATE_SETTINGS, LOCAL_SETTINGS, credentials_for, read_settings
 from .shadow import STOPPING, ShadowStore, dumps
 from .shadow_recovery import checkpoint_for, restore_account
 from .strategy_imports import (
@@ -191,9 +191,16 @@ class NodeProcess:
 
 
 class Dashboard:
-    def __init__(self, http: httpx.AsyncClient, state_directory: Path) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        state_directory: Path,
+        *,
+        research_only: bool = False,
+    ) -> None:
         self.gate = GateRest(http)
         self.http = http
+        self.research_only = research_only
         self.fee_credentials = None
         self.testnet = None
         self.node = NodeProcess()
@@ -207,6 +214,8 @@ class Dashboard:
         self.shadow_tasks = {}
 
     def reload_credentials(self) -> None:
+        if self.research_only:
+            return
         settings = read_settings()
         self.fee_credentials = credentials_for(settings, "GATE_FEE")
         credentials = credentials_for(settings, "GATE_TEST")
@@ -228,7 +237,7 @@ class Dashboard:
             "test_node": self.test_node.status(),
             "as_of": current_ms(),
             "test_configured": self.testnet is not None,
-            "testnet_arm_available": True,
+            "testnet_arm_available": not self.research_only,
             "testnet_history_available": True,
             "fees_configured": self.fee_credentials is not None,
             "shadows": shadows,
@@ -282,6 +291,37 @@ async def sample_equity(dashboard: Dashboard) -> None:
                     LOG.exception("Could not journal Shadow equity for %s", run.id)
 
 
+async def _restore_strategies(app, dashboard: Dashboard) -> None:
+    registry = app.state.strategies
+    uploads = UploadStore(dashboard.shadow_store.path.parent)
+    app.state.upload_code = issue_upload_code(uploads.path.parent)
+    for name in registry.attach_uploads(uploads):
+        try:
+            await asyncio.to_thread(registry.activate, name)
+        except Exception:
+            LOG.exception("Uploaded strategy %s did not pass validation", name)
+            # Keep the saved source available for a corrected upload.
+            uploads.set_enabled(name, False)
+    for saved in dashboard.shadow_store.pending():
+        strategy = saved["strategy"]
+        try:
+            _resume_shadow(
+                dashboard,
+                registry.paper(strategy),
+                strategy,
+                saved["id"],
+                automatic=True,
+            )
+        except Exception as exc:
+            LOG.exception("Could not resume Shadow run %s", saved["id"])
+            reason = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                else "Failed to restore Shadow account"
+            )
+            dashboard.shadow_store.interrupt(saved, reason)
+
+
 @asynccontextmanager
 async def lifespan(app):
     state = Path(
@@ -298,35 +338,11 @@ async def lifespan(app):
         http = await stack.enter_async_context(
             httpx.AsyncClient(timeout=12, follow_redirects=False)
         )
-        dashboard = app.state.dashboard = Dashboard(http, state)
-        registry = app.state.strategies
-        uploads = UploadStore(dashboard.shadow_store.path.parent)
-        app.state.upload_code = issue_upload_code(uploads.path.parent)
-        for name in registry.attach_uploads(uploads):
-            try:
-                await asyncio.to_thread(registry.activate, name)
-            except Exception:
-                LOG.exception("Uploaded strategy %s did not pass validation", name)
-                # Keep the saved source available for a corrected upload.
-                uploads.set_enabled(name, False)
-        for saved in dashboard.shadow_store.pending():
-            strategy = saved["strategy"]
-            try:
-                _resume_shadow(
-                    dashboard,
-                    registry.paper(strategy),
-                    strategy,
-                    saved["id"],
-                    automatic=True,
-                )
-            except Exception as exc:
-                LOG.exception("Could not resume Shadow run %s", saved["id"])
-                reason = (
-                    str(exc)
-                    if isinstance(exc, ValueError)
-                    else "Failed to restore Shadow account"
-                )
-                dashboard.shadow_store.interrupt(saved, reason)
+        dashboard = app.state.dashboard = Dashboard(
+            http, state, research_only=app.state.research_only
+        )
+        if not app.state.accounts_only:
+            await _restore_strategies(app, dashboard)
         sampler = asyncio.create_task(sample_equity(dashboard))
         try:
             yield
@@ -804,7 +820,7 @@ async def backtest_all(request: Request):
                 options = replay.resolve_options({**common, **overrides})
             except ValueError as exc:
                 raise ValueError(f"{label} · {exc}") from exc
-            spec = BacktestSpec(key, package, root, options)
+            spec = BacktestSpec(key, package, root, options, plugin.source_id)
             plans.append((spec, label))
     if settings:
         raise ValueError("Unknown or inactive strategy in comparison settings")
@@ -835,6 +851,7 @@ async def backtest(request: Request):
                 root=None if "upload" in registry.config[package] else registry.root,
                 package=package,
                 options=options,
+                source_id=plugin.source_id,
             )
         )
     except BacktestBusy as exc:
@@ -1083,9 +1100,21 @@ async def input_error(request: Request, error: ValueError):
 
 
 def create_app(
-    strategy_root: Path | None = None, *, validate_all: bool = False
+    strategy_root: Path | None = None,
+    *,
+    validate_all: bool = False,
+    research_only: bool = False,
+    accounts_only: bool = False,
 ) -> Starlette:
     """Register trusted local strategies before accepting any user requests."""
+    if accounts_only and (strategy_root or validate_all or research_only):
+        raise ValueError("The accounts service cannot load strategies")
+    if research_only and (
+        GATE_SETTINGS.intersection(os.environ) or os.access(LOCAL_SETTINGS, os.R_OK)
+    ):
+        raise ValueError(
+            "Use a research account without access to Gate credentials or the desk .env file"
+        )
     registry = StrategyRegistry(strategy_root)
     for name, options in registry.config.items():
         if options["enabled"] or validate_all:
@@ -1131,6 +1160,8 @@ def create_app(
         exception_handlers={GateError: gate_error, ValueError: input_error},
     )
     app.state.strategies = registry
+    app.state.research_only = research_only
+    app.state.accounts_only = accounts_only
     app.state.import_lock = asyncio.Lock()
     return app
 

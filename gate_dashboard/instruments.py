@@ -51,15 +51,23 @@ def instrument_id(product: GateProduct, symbol: str) -> InstrumentId:
     return InstrumentId(Symbol(f"{symbol}-{_SUFFIXES[product]}"), VENUE)
 
 
-def _quantity(value: Decimal) -> Quantity:
-    quantity = Quantity.from_str(format(value.normalize(), "f"))
+def _exact_text(value: Decimal, precision: int | None) -> str:
+    if not value.is_finite():
+        raise ValueError("Expected a finite Gate amount")
+    if precision is None:
+        return format(value.normalize(), "f")
+    return format(value, f".{precision}f")
+
+
+def as_quantity(value: Decimal, precision: int | None = None) -> Quantity:
+    quantity = Quantity.from_str(_exact_text(value, precision))
     if quantity.as_decimal() != value:
         raise ValueError("Gate quantity exceeds Nautilus precision")
     return quantity
 
 
-def _price(value: Decimal) -> Price:
-    price = Price.from_str(format(value.normalize(), "f"))
+def as_price(value: Decimal, precision: int | None = None) -> Price:
+    price = Price.from_str(_exact_text(value, precision))
     if price.as_decimal() != value:
         raise ValueError("Gate price exceeds Nautilus precision")
     return price
@@ -82,7 +90,7 @@ def make_instrument(
     }
     if product == GateProduct.TRADFI:
         # The public symbol list omits MT5 lot sizes. Model prices per underlying unit
-        tick = _price(price_tick(spec))
+        tick = as_price(price_tick(spec))
         return Cfd(
             **common,
             asset_class=_CATEGORIES.get(
@@ -96,7 +104,7 @@ def make_instrument(
         )
 
     terms = GateTerms.from_spec(product, spec)
-    tick = _price(terms.tick)
+    tick = as_price(terms.tick)
     common.update(price_precision=tick.precision, price_increment=tick)
     if product == GateProduct.TRADFI_SPOT:
         # The native Equity model trades whole shares
@@ -112,15 +120,15 @@ def make_instrument(
             **common,
             currency=Currency.from_str(spec["quote_currency"]),
             isin=spec.get("isin") or None,
-            lot_size=_quantity(max(Decimal(1), terms.step)),
-            min_quantity=_quantity(minimum),
-            max_quantity=_quantity(maximum),
+            lot_size=as_quantity(max(Decimal(1), terms.step)),
+            min_quantity=as_quantity(minimum),
+            max_quantity=as_quantity(maximum),
         )
 
     common.update(
-        multiplier=_quantity(terms.multiplier),
-        min_quantity=_quantity(terms.minimum),
-        max_quantity=_quantity(terms.maximum),
+        multiplier=as_quantity(terms.multiplier),
+        min_quantity=as_quantity(terms.minimum),
+        max_quantity=as_quantity(terms.maximum),
     )
     if product == GateProduct.STOCK_OPTIONS:
         if terms.step % 1:
@@ -143,7 +151,7 @@ def make_instrument(
             option_kind=OptionKind.CALL
             if spec["option_type"] == "call"
             else OptionKind.PUT,
-            strike_price=_price(positive(spec, "strike_price")),
+            strike_price=as_price(positive(spec, "strike_price")),
             strike_currency=currency,
             quote_currency=currency,
             settlement_currency=currency,
@@ -153,7 +161,7 @@ def make_instrument(
             }.get(spec.get("settlement_type")),
             activation_ns=0,
             expiration_ns=int(close.timestamp()) * 1_000_000_000,
-            lot_size=_quantity(terms.step),
+            lot_size=as_quantity(terms.step),
         )
 
     underlying = (
@@ -162,7 +170,10 @@ def make_instrument(
     if spec.get("underlying", underlying) != underlying:
         raise ValueError("Gate contract underlying mismatch")
     base, quote = (Currency.from_str(code) for code in underlying.split("_"))
-    step = _quantity(terms.step)
+    # Parquet decoding resolves currency codes through the Nautilus registry.
+    Currency.register(base, overwrite=False)
+    Currency.register(quote, overwrite=False)
+    step = as_quantity(terms.step)
     common.update(
         quote_currency=quote,
         settlement_currency=quote,
@@ -191,6 +202,6 @@ def make_instrument(
     return CryptoOption(
         **common,
         option_kind=OptionKind.CALL if kind == "C" else OptionKind.PUT,
-        strike_price=_price(Decimal(strike)),
+        strike_price=as_price(Decimal(strike)),
         strike_currency=quote,
     )

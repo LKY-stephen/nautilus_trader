@@ -22,6 +22,7 @@ use nautilus_backtest::{
 };
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
+    accounts::Account,
     data::QuoteTick,
     enums::{AccountType, BookType, OmsType, OrderSide, PositionAdjustmentType},
     fees::MakerTakerFeeRates,
@@ -33,10 +34,20 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 pub const NS: u64 = 1_000_000_000;
+pub const CAPITAL: u64 = 10_000;
+pub const LEG_CAP: u64 = 1_000;
 
-pub fn engine(contracts: &[(&CryptoPerpetual, Decimal)]) -> Result<BacktestEngine> {
+pub fn engine(
+    contracts: &[(&CryptoPerpetual, Decimal)],
+    capital: Decimal,
+) -> Result<BacktestEngine> {
     let (instrument, _) = contracts.first().context("Missing Gate instruments")?;
     let currency = instrument.settlement_currency;
+    let balance = Money::from_decimal(capital, currency)?;
+    ensure!(
+        capital > Decimal::ZERO && balance.as_decimal() == capital,
+        "Invalid starting balance"
+    );
     let venue = instrument.id.venue;
     let mut model = MakerTakerFeeModel::zero();
     for (contract, fee) in contracts {
@@ -50,18 +61,25 @@ pub fn engine(contracts: &[(&CryptoPerpetual, Decimal)]) -> Result<BacktestEngin
         ensure!(*fee >= Decimal::ZERO, "Invalid fee");
         model.set_override(contract.id, MakerTakerFeeRates::new(*fee, *fee));
     }
-    let mut engine = BacktestEngine::new(BacktestEngineConfig {
+    let mut config = BacktestEngineConfig {
         bypass_logging: true,
         run_analysis: false,
         ..Default::default()
-    })?;
+    };
+    // Marks in this historical feed are settlement snapshots only. Prefer the
+    // current executable quote for equity even after the first funding payment.
+    config
+        .portfolio
+        .get_or_insert_with(Default::default)
+        .use_mark_prices = false;
+    let mut engine = BacktestEngine::new(config)?;
     engine.add_venue(
         SimulatedVenueConfig::builder()
             .venue(venue)
             .oms_type(OmsType::Netting)
             .account_type(AccountType::Margin)
             .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("10000 USDT")])
+            .starting_balances(vec![balance])
             .base_currency(currency)
             .fee_model(FeeModelAny::MakerTaker(model).into())
             .bar_execution(false)
@@ -81,6 +99,7 @@ pub fn size(
     price: Decimal,
     amount: Decimal,
 ) -> Result<Option<Quantity>> {
+    ensure!(price > Decimal::ZERO, "Invalid sizing price");
     let max = instrument
         .max_quantity
         .context("Missing order maximum")?
@@ -89,7 +108,10 @@ pub fn size(
         .min_quantity
         .context("Missing order minimum")?
         .as_decimal();
-    let cap = amount / (price * instrument.multiplier.as_decimal());
+    let cap = price
+        .checked_mul(instrument.multiplier.as_decimal())
+        .and_then(|unit| amount.checked_div(unit))
+        .context("Invalid contract value")?;
     if cap < min {
         return Ok(None);
     }
@@ -116,7 +138,14 @@ pub fn quote(
         mid > offset && (mid % tick).is_zero(),
         "Unrepresentable quote at {time}"
     );
-    let size = instrument.max_quantity.context("Missing quote size")?;
+    // A whole-number limit can have less precision than the contract step.
+    // The matching engine requires both quote sizes at instrument precision.
+    let limit = instrument
+        .max_quantity
+        .context("Missing quote size")?
+        .as_decimal();
+    let size = Quantity::from_decimal_dp(limit, instrument.size_precision)?;
+    ensure!(size.as_decimal() == limit, "Unrepresentable quote size");
     QuoteTick::new_checked(
         instrument.id,
         Price::from_decimal_dp(mid - offset, instrument.price_precision)?,
@@ -126,6 +155,56 @@ pub fn quote(
         time.into(),
         time.into(),
     )
+}
+
+/// Include snapshots of earlier netting cycles as well as the last closed position.
+pub fn closed_positions(engine: &mut BacktestEngine) -> Vec<Position> {
+    let cache = engine.kernel_mut().cache();
+    let cache = cache.borrow();
+    let mut positions = cache.position_snapshots(None, None);
+    positions.extend(
+        cache
+            .positions_closed(None, None, None, None, None)
+            .into_iter()
+            .map(|p| (*p).clone()),
+    );
+    positions.sort_by_key(|p| (p.ts_closed, p.instrument_id));
+    positions
+}
+
+/// Reconcile the native account before publishing any base or stress result.
+pub fn final_account(
+    engine: &mut BacktestEngine,
+    instrument: &CryptoPerpetual,
+    capital: Decimal,
+) -> Result<(Decimal, Vec<Position>)> {
+    let positions = closed_positions(engine);
+    let cache = engine.kernel_mut().cache();
+    let cache = cache.borrow();
+    ensure!(
+        cache.positions_open_count(None, None, None, None, None) == 0
+            && cache.orders_open_count(None, None, None, None, None) == 0
+            && cache.orders_inflight_count(None, None, None, None, None) == 0,
+        "Incomplete run with outstanding risk"
+    );
+    let balance = cache
+        .account_for_venue(&instrument.id.venue)
+        .context("Missing Gate account")?
+        .balance_total(Some(instrument.settlement_currency))
+        .context("Missing USDT balance")?
+        .as_decimal();
+    let mut realized = Decimal::ZERO;
+    for position in &positions {
+        realized += position
+            .realized_pnl
+            .context("Missing realized P&L")?
+            .as_decimal();
+    }
+    ensure!(
+        realized == balance - capital,
+        "Venue balance and positions disagree"
+    );
+    Ok((balance, positions))
 }
 
 pub fn trade(position: &Position, symbol: &str, reason: &str) -> Result<Value> {

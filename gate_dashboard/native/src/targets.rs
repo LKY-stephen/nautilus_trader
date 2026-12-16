@@ -21,7 +21,6 @@ use anyhow::{Context, Result, ensure};
 use nautilus_backtest::engine::BacktestEngine;
 use nautilus_common::actor::DataActor;
 use nautilus_model::{
-    accounts::Account,
     data::{Data, FundingRateUpdate, MarkPriceUpdate, QuoteTick},
     enums::OrderSide,
     events::{OrderDenied, OrderRejected},
@@ -36,11 +35,24 @@ use nautilus_trading::{
 };
 use pyo3::{exceptions::PyValueError, prelude::*};
 use rust_decimal::Decimal;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::venue::{self, NS};
 
 type Prices = BTreeMap<String, String>;
+type Payments = BTreeMap<String, (String, String)>;
+type Decision = (Prices, String, bool);
+type Frame = (Py<PyAny>, Prices, Prices);
+
+/// Both books iterate in symbol order. A partial or missing hedge must fail
+/// on this open, before a later quote could mask the discrepancy.
+fn verify_fills(
+    expected: BTreeMap<String, Decimal>,
+    filled: impl Iterator<Item = (String, Decimal)>,
+) -> Result<()> {
+    ensure!(filled.eq(expected), "Incomplete portfolio rebalance");
+    Ok(())
+}
 
 #[derive(Debug)]
 enum Action {
@@ -102,6 +114,7 @@ pub(crate) struct TargetAccount {
     engine: BacktestEngine,
     instruments: BTreeMap<String, CryptoPerpetual>,
     slip: Decimal,
+    capital: Decimal,
     commands: Rc<RefCell<Commands>>,
     groups: BTreeMap<(InstrumentId, u64), u64>,
     reasons: BTreeMap<(InstrumentId, u64), String>,
@@ -114,7 +127,11 @@ fn invalid(err: anyhow::Error) -> PyErr {
 }
 
 impl TargetAccount {
-    fn build(specs: Vec<(String, String)>, slippage: &str) -> Result<Self> {
+    fn build(
+        specs: Vec<(CryptoPerpetual, String)>,
+        slippage: &str,
+        capital: Option<&str>,
+    ) -> Result<Self> {
         let slip = Decimal::from_str_exact(slippage)?;
         ensure!(
             (Decimal::ZERO..Decimal::ONE).contains(&slip),
@@ -122,8 +139,7 @@ impl TargetAccount {
         );
         let mut instruments = BTreeMap::new();
         let mut fees = BTreeMap::new();
-        for (payload, rate) in specs {
-            let contract: CryptoPerpetual = serde_json::from_str(&payload)?;
+        for (contract, rate) in specs {
             let symbol = contract.raw_symbol.to_string();
             fees.insert(symbol.clone(), Decimal::from_str_exact(&rate)?);
             ensure!(
@@ -135,7 +151,11 @@ impl TargetAccount {
             .iter()
             .map(|(symbol, i)| (i, fees[symbol]))
             .collect();
-        let mut engine = venue::engine(&contracts)?;
+        let capital = capital
+            .map(Decimal::from_str_exact)
+            .transpose()?
+            .unwrap_or_else(|| Decimal::from(venue::CAPITAL));
+        let mut engine = venue::engine(&contracts, capital)?;
         let commands = Rc::new(RefCell::new(Commands::default()));
         engine.add_strategy(Targets {
             core: StrategyCore::new(StrategyConfig {
@@ -150,6 +170,7 @@ impl TargetAccount {
             engine,
             instruments,
             slip,
+            capital,
             commands,
             groups: BTreeMap::new(),
             reasons: BTreeMap::new(),
@@ -302,28 +323,67 @@ impl TargetAccount {
             }
             self.observe(at, data)?;
         }
-        let actual = self.open();
-        ensure!(
-            actual.len() == expected.len()
-                && actual
-                    .iter()
-                    .all(|(symbol, p)| expected.get(symbol) == Some(&p.signed_qty)),
-            "Incomplete portfolio rebalance"
-        );
+        let filled = self
+            .open()
+            .into_iter()
+            .map(|(symbol, p)| (symbol, p.signed_qty));
+        verify_fills(expected, filled)?;
         Ok(Some(entered))
     }
 
-    fn rows(&mut self) -> Result<String> {
-        let cache = self.engine.kernel_mut().cache();
-        let cache = cache.borrow();
-        let mut positions = cache.position_snapshots(None, None);
-        positions.extend(
-            cache
-                .positions_closed(None, None, None, None, None)
+    fn snapshot(&mut self, time: u64) -> Value {
+        let positions = self
+            .open()
+            .into_iter()
+            .map(|(symbol, position)| {
+                let quantity = position.signed_qty * position.multiplier.as_decimal();
+                json!({
+                    "symbol": symbol,
+                    "quantity": quantity.to_string(),
+                    "price": position.avg_px_open.to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"t":time, "positions":positions})
+    }
+
+    fn mark(&mut self, time: u64, prices: &Prices) -> Result<Decimal> {
+        if !prices.is_empty() {
+            let data = prices
                 .iter()
-                .map(|p| (**p).clone()),
-        );
-        positions.sort_by_key(|p| (p.ts_closed, p.instrument_id));
+                .map(|(symbol, price)| self.tick(symbol, price, time).map(Data::Quote))
+                .collect::<Result<Vec<_>>>()?;
+            self.observe(time, data)?;
+        }
+        let i = self
+            .instruments
+            .values()
+            .next()
+            .expect("Nonempty instruments");
+        let venue = i.id.venue;
+        let currency = i.settlement_currency;
+        let mut portfolio = self.engine.kernel_mut().portfolio.borrow_mut();
+        let equity = portfolio.equity(&venue, None);
+        if !portfolio.missing_price_instruments(&venue, None).is_empty() {
+            anyhow::bail!("Incomplete portfolio valuation");
+        }
+        equity
+            .get(&currency)
+            .map(|m| m.as_decimal())
+            .context("No portfolio equity")
+    }
+
+    fn end(&mut self) -> Result<(Decimal, Vec<Position>)> {
+        self.engine.end()?;
+        let instrument = self
+            .instruments
+            .values()
+            .next()
+            .context("Missing instruments")?;
+        venue::final_account(&mut self.engine, instrument, self.capital)
+    }
+
+    fn rows(&self, positions: Vec<Position>) -> Result<Vec<Value>> {
         let mut rows = Vec::with_capacity(positions.len());
         for p in positions {
             let key = (p.instrument_id, p.ts_opened.as_u64());
@@ -338,10 +398,10 @@ impl TargetAccount {
             }
             rows.push(row);
         }
-        Ok(serde_json::to_string(&rows)?)
+        Ok(rows)
     }
 
-    fn settlement(&mut self, time: u64, values: BTreeMap<String, (String, String)>) -> Result<()> {
+    fn settlement(&mut self, time: u64, values: Payments) -> Result<()> {
         let mut data = vec![];
         let ts = time.into();
         for (symbol, (rate, mark)) in values {
@@ -374,99 +434,210 @@ impl TargetAccount {
 #[pymethods]
 impl TargetAccount {
     #[new]
-    fn new(specs: Vec<(String, String)>, slippage: &str) -> PyResult<Self> {
-        Self::build(specs, slippage).map_err(invalid)
+    #[pyo3(signature = (specs, slippage, capital=None))]
+    fn new(
+        specs: Vec<(CryptoPerpetual, String)>,
+        slippage: &str,
+        capital: Option<&str>,
+    ) -> PyResult<Self> {
+        Self::build(specs, slippage, capital).map_err(invalid)
     }
 
-    fn apply(
+    /// Drive one isolated venue. Only closed-frame observations reach the decision function.
+    #[pyo3(signature = (window, frame_at, decide, payments, stop_fraction, observe=None))]
+    fn replay(
         &mut self,
-        time: u64,
-        prices: Prices,
-        targets: Prices,
-        reason: &str,
-    ) -> PyResult<Option<bool>> {
-        self.rebalance(time, prices, targets, reason)
-            .map_err(invalid)
-    }
-
-    fn opened(&mut self) -> BTreeMap<String, u64> {
-        self.open()
-            .into_iter()
-            .map(|(s, p)| (s, p.ts_opened.as_u64() / NS))
-            .collect()
-    }
-
-    fn holdings(&mut self) -> Vec<(String, String, String)> {
-        self.open()
-            .into_iter()
-            .map(|(symbol, position)| {
-                let quantity = position.signed_qty * position.multiplier.as_decimal();
-                (
-                    symbol,
-                    quantity.to_string(),
-                    position.avg_px_open.to_string(),
-                )
-            })
-            .collect()
-    }
-
-    fn trades(&mut self) -> PyResult<String> {
-        self.rows().map_err(invalid)
-    }
-
-    fn settle(&mut self, time: u64, values: BTreeMap<String, (String, String)>) -> PyResult<()> {
-        self.settlement(time, values).map_err(invalid)
-    }
-
-    fn mark(&mut self, time: u64, prices: Prices) -> PyResult<String> {
-        if !prices.is_empty() {
-            let data = prices
-                .iter()
-                .map(|(symbol, price)| self.tick(symbol, price, time).map(Data::Quote))
-                .collect::<Result<Vec<_>>>()
-                .map_err(invalid)?;
-            self.observe(time, data).map_err(invalid)?;
+        window: (u64, u64, u64, u64),
+        frame_at: &Bound<'_, PyAny>,
+        decide: &Bound<'_, PyAny>,
+        mut payments: BTreeMap<u64, Payments>,
+        stop_fraction: Option<&str>,
+        observe: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        let (start, end, step, warmup) = window;
+        if step == 0
+            || start >= end
+            || end > u64::MAX / NS
+            || warmup > i64::MAX as u64
+            || !start.is_multiple_of(step)
+            || !end.is_multiple_of(step)
+            || !warmup.is_multiple_of(step)
+        {
+            return Err(PyValueError::new_err("Invalid target replay window"));
         }
-        let i = self
-            .instruments
-            .values()
-            .next()
-            .expect("Nonempty instruments");
-        let venue = i.id.venue;
-        let currency = i.settlement_currency;
-        let mut portfolio = self.engine.kernel_mut().portfolio.borrow_mut();
-        let equity = portfolio.equity(&venue, None);
-        if !portfolio.missing_price_instruments(&venue, None).is_empty() {
-            return Err(PyValueError::new_err("Incomplete portfolio valuation"));
+        let decimal = |value: &str| {
+            Decimal::from_str_exact(value).map_err(|e| PyValueError::new_err(e.to_string()))
+        };
+        let limit = stop_fraction.map(decimal).transpose()?;
+        if limit.is_some_and(|v| v <= Decimal::ZERO || v > Decimal::ONE) {
+            return Err(PyValueError::new_err("Invalid drawdown stop"));
         }
-        equity
-            .get(&currency)
-            .map(|m| m.as_decimal().normalize().to_string())
-            .ok_or_else(|| PyValueError::new_err("No portfolio equity"))
-    }
-
-    fn finish(&mut self) -> PyResult<String> {
-        if !self.open().is_empty() {
-            return Err(PyValueError::new_err("Outstanding exposure"));
+        let mut peak = self.capital;
+        let mut curve = vec![json!({"t":start,"c":peak.to_string()})];
+        let mut snapshots = Vec::new();
+        let mut pending: Option<Decision> = None;
+        let mut stopped = None;
+        let mut depleted = None;
+        let mut missing = 0;
+        let mut skipped = 0;
+        for t in (start as i64 - warmup as i64..end as i64).step_by(step as usize) {
+            let (frame, opens, closes): Frame = frame_at.call1((t,))?.extract()?;
+            let closed = t + step as i64;
+            let mut entered = false;
+            let mut accepted_equity = None;
+            let trading = t >= start as i64;
+            if trading {
+                let time = t as u64 * NS;
+                // Settle the old position before a prior decision can reach this open.
+                if let Some(values) = payments.remove(&(t as u64)) {
+                    self.settlement(time, values).map_err(invalid)?;
+                }
+                if opens.len() != self.instruments.len() {
+                    missing += 1;
+                    skipped += i32::from(pending.is_some());
+                } else if let Some((mut targets, reason, weights)) = pending.take() {
+                    // Only an accepted order can reset a strategy's exit reference
+                    let mut before = None;
+                    if observe.is_some() || (weights && !targets.is_empty()) {
+                        let equity = self.mark(time + 1, &opens).map_err(invalid)?;
+                        before = Some(equity);
+                        if equity <= Decimal::ZERO {
+                            targets.clear();
+                            depleted = Some(t);
+                        }
+                        if weights {
+                            for amount in targets.values_mut() {
+                                *amount = decimal(amount)?
+                                    .checked_mul(equity)
+                                    .ok_or_else(|| PyValueError::new_err("Invalid target weight"))?
+                                    .to_string();
+                            }
+                        }
+                    }
+                    match self
+                        .rebalance(time + 2, opens, targets, &reason)
+                        .map_err(invalid)?
+                    {
+                        None => skipped += 1,
+                        Some(entry) => {
+                            entered = entry;
+                            accepted_equity = before;
+                            snapshots.push(self.snapshot(t as u64));
+                        }
+                    }
+                }
+                // Older archives may carry a publication time inside the candle.
+                while payments
+                    .first_key_value()
+                    .is_some_and(|(due, _)| *due < closed as u64)
+                {
+                    let (due, values) = payments.pop_first().expect("Checked nonempty");
+                    self.settlement(due * NS, values).map_err(invalid)?;
+                }
+            }
+            let active = trading
+                && self
+                    .engine
+                    .kernel_mut()
+                    .cache()
+                    .borrow()
+                    .positions_open_count(None, None, None, None, None)
+                    > 0;
+            let enabled = closed >= start as i64 && stopped.is_none() && depleted.is_none();
+            let mark = if trading {
+                let at = closed as u64 * NS;
+                let equity = self.mark(at - 10, &closes).map_err(invalid)?;
+                if let Some(observer) = observe {
+                    observer.call1((
+                        closed,
+                        equity.to_string(),
+                        accepted_equity.map(|value| value.to_string()),
+                    ))?;
+                }
+                Some((at, equity))
+            } else {
+                None
+            };
+            let decision = decide.call1((closed, frame, active, enabled, entered))?;
+            pending = if enabled { decision.extract()? } else { None };
+            let Some((at, mut equity)) = mark else {
+                continue;
+            };
+            peak = peak.max(equity);
+            let reason = if equity <= Decimal::ZERO && depleted.is_none() {
+                depleted = Some(closed);
+                Some("Capital exhausted")
+            } else if stopped.is_none() && limit.is_some_and(|v| peak - equity >= peak * v) {
+                stopped = Some(closed);
+                Some("Drawdown stop")
+            } else if closed as u64 == end {
+                Some("End of data")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                pending = None;
+                if active {
+                    if self
+                        .rebalance(at - 4, closes, Prices::new(), reason)
+                        .map_err(invalid)?
+                        .is_none()
+                    {
+                        return Err(PyValueError::new_err(
+                            "Missing exit prices for open exposure",
+                        ));
+                    }
+                    snapshots.push(self.snapshot(closed as u64));
+                    equity = self.mark(at - 1, &Prices::new()).map_err(invalid)?;
+                }
+            }
+            curve.push(json!({"t":closed,"c":equity.normalize().to_string()}));
         }
-        self.engine.end().map_err(invalid)?;
-        let i = self
-            .instruments
-            .values()
-            .next()
-            .expect("Nonempty instruments");
-        let balance = self
-            .engine
-            .kernel_mut()
-            .cache()
-            .borrow()
-            .account_for_venue(&i.id.venue)
-            .and_then(|account| account.balance_total(Some(i.settlement_currency)))
-            .ok_or_else(|| PyValueError::new_err("Missing USDT balance"))?;
-        Ok(balance.as_decimal().normalize().to_string())
+        let (final_balance, positions) = self.end().map_err(invalid)?;
+        let balance = final_balance.normalize().to_string();
+        if !payments.is_empty() || curve.last().is_none_or(|row| row["c"] != balance) {
+            return Err(PyValueError::new_err(
+                "Incomplete funding or unreconciled final balance",
+            ));
+        }
+        let mut result = json!({
+            "curve":curve, "trades":self.rows(positions).map_err(invalid)?,
+            "position_snapshots":snapshots, "skipped":skipped, "missing_frames":missing,
+        });
+        if let Some(time) = depleted {
+            result["depleted_at"] = json!(time);
+        }
+        if let Some(time) = stopped {
+            result["drawdown_stop_at"] = json!(time);
+        }
+        Ok(result.to_string())
     }
 
     fn dispose(&mut self) {
         self.engine.dispose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::complete(Some(-20), true)]
+    #[case::partial(Some(-19), false)]
+    #[case::wrong_direction(Some(20), false)]
+    #[case::unhedged_at_deadline(None, false)]
+    fn test_hedge_at_matching_deadline(#[case] hedge: Option<i32>, #[case] complete: bool) {
+        let expected = BTreeMap::from([
+            ("BTC_USDT".to_owned(), Decimal::ONE),
+            ("ETH_USDT".to_owned(), Decimal::from(-20)),
+        ]);
+        let mut filled = BTreeMap::from([("BTC_USDT".to_owned(), Decimal::ONE)]);
+        if let Some(qty) = hedge {
+            filled.insert("ETH_USDT".to_owned(), Decimal::from(qty));
+        }
+        assert_eq!(verify_fills(expected, filled.into_iter()).is_ok(), complete);
     }
 }

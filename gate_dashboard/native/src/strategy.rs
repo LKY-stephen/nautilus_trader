@@ -37,8 +37,17 @@ use rust_decimal::Decimal;
 use crate::replay::{STEP, Trace};
 use gate_manager::venue::{self, NS};
 
-use gate_manager::RISK_WINDOW as WINDOW;
 const HOUR: u64 = 3600;
+const LOOKBACK: usize = 14;
+const WINDOW: usize = 24;
+
+/// Compare the current range with the preceding observations only.
+fn volatile(range: Decimal, history: impl ExactSizeIterator<Item = Decimal>) -> bool {
+    history.len() < WINDOW
+        || range
+            > Decimal::new(3, 3)
+                .max(history.sum::<Decimal>() * Decimal::from(3) / Decimal::from(WINDOW))
+}
 
 #[derive(Debug)]
 pub(crate) struct Pullback {
@@ -75,8 +84,8 @@ impl Pullback {
             bar_type,
             start,
             end,
-            scalp: RelativeStrengthIndex::new(14, None),
-            trend: RelativeStrengthIndex::new(14, None),
+            scalp: RelativeStrengthIndex::new(LOOKBACK, None),
+            trend: RelativeStrengthIndex::new(LOOKBACK, None),
             ranges: VecDeque::with_capacity(WINDOW),
             shock_until: 0,
             entry: None,
@@ -122,7 +131,8 @@ impl Pullback {
             return Ok(());
         }
         let price = if side == OrderSide::Buy { ask } else { bid };
-        let Some(quantity) = venue::size(&self.instrument, price, Decimal::from(1000))? else {
+        let Some(quantity) = venue::size(&self.instrument, price, Decimal::from(venue::LEG_CAP))?
+        else {
             return Ok(());
         };
         let order = self.order().market(
@@ -170,7 +180,7 @@ impl DataActor for Pullback {
             self.trend.update_raw(bar.close.as_f64());
         }
         let range = (bar.high.as_decimal() - bar.low.as_decimal()) / bar.open.as_decimal();
-        let volatile = gate_manager::volatile(range, self.ranges.iter().copied());
+        let volatile = volatile(range, self.ranges.iter().copied());
         if self.ranges.len() == WINDOW {
             self.ranges.pop_front();
         }
@@ -181,9 +191,7 @@ impl DataActor for Pullback {
         if t < self.start {
             return Ok(());
         }
-        if t == self.start || t == self.end || t.is_multiple_of(HOUR) {
-            self.sample(t)?;
-        }
+        self.sample(t)?;
         if self.trace.borrow().depleted_at.is_some() {
             return Ok(());
         }
@@ -275,5 +283,21 @@ impl DataActor for Pullback {
             .exits
             .insert(position.ts_opened, reason);
         self.close_position(position, None, None, None, Some(true), None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_shock_filter_uses_only_previous_ranges() {
+        let quiet = Decimal::new(2, 3);
+        let ranges = [quiet; 24];
+        assert!(volatile(quiet, ranges[..23].iter().copied()));
+        assert!(!volatile(quiet, ranges.into_iter()));
+        assert!(volatile(Decimal::new(4, 2), ranges.into_iter()));
     }
 }

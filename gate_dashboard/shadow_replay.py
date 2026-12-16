@@ -6,7 +6,7 @@ import tempfile
 from decimal import Decimal
 from pathlib import Path
 
-from .portfolio import Contract, Signal
+from .execution import Contract, Signal
 from .shadow import FeeSnapshot, ShadowRun, ShadowStore, dumps
 from .tape import tape_events
 

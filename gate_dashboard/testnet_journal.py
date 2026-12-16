@@ -320,16 +320,30 @@ class OrderJournal:
         client_id: str | None = None,
         reference: str | None = None,
         venue_id: str | None = None,
+        symbol: str | None = None,
     ) -> dict | None:
         with closing(self._connect()) as conn:
-            row = conn.execute(
+            rows = conn.execute(
                 """
                 SELECT * FROM gate_test_orders WHERE account=? AND
                 (client_id=? OR reference=? OR venue_id=?)
             """,
                 (account, client_id, reference, venue_id),
-            ).fetchone()
-            return dict(row) if row else None
+            ).fetchall()
+        if not rows:
+            return None
+        supplied = {
+            "client_id": client_id,
+            "reference": reference,
+            "venue_id": venue_id,
+            "symbol": symbol,
+        }
+        if len(rows) != 1 or any(
+            value is not None and rows[0][key] != value
+            for key, value in supplied.items()
+        ):
+            raise JournalConflict("Gate order identifiers disagree with the journal")
+        return dict(rows[0])
 
     def unresolved(self, account: str) -> list[dict]:
         with closing(self._connect()) as conn:

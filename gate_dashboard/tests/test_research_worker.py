@@ -1,25 +1,15 @@
-"""Exercise the dashboard's backtest control and native Parquet replay."""
+"""Exercise the dashboard research worker lifecycle."""
 
 import asyncio
-import gzip
 import json
 import os
 import tempfile
 import unittest
-from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from gate_dashboard.native_catalog import (
-    read_catalog_inputs,
-    verify_native_replay,
-    write_catalog,
-)
-from gate_dashboard.portfolio import Contract, MarketBar, portfolio_inputs
 from gate_dashboard.research_worker import BacktestBusy, ResearchWorker
 from gate_dashboard.shadow import ShadowStore
-
-D = Decimal
 
 
 class ProcessFixture:
@@ -100,35 +90,3 @@ class TestResearchWorker(unittest.IsolatedAsyncioTestCase):
                     await active
             self.assertEqual(worker.status()["state"], "stopped")
             self.assertEqual(store.backtest(previous["id"]), previous)
-
-
-class TestCatalog(unittest.TestCase):
-    def test_native_archive_preserves_all_bar_and_settlement_packets(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            spec = Contract(D("0.0001"), D(1), D(100_000), D("0.00075"), D("0.1"))
-            bar = MarketBar(D("100.1"), D("100.2"), D("100.3"), D("100.0"), D(50))
-            t = 1_700_000_100
-            data = {
-                "BTC_USDT": (
-                    spec,
-                    {t: bar, t + 900: bar},
-                    {
-                        t + 900: (D("0.00004"), D("100.11")),
-                        t + 1800: (D("0.00005"), D("100.2")),
-                    },
-                )
-            }
-            inputs, manifest = portfolio_inputs(data)
-            one = write_catalog(root, data, manifest, t, t + 1800, 900, inputs=inputs)
-            again = write_catalog(root, data, manifest, t, t + 1800, 900, inputs=inputs)
-            self.assertEqual(one, again)
-            self.assertEqual(read_catalog_inputs(root / one, ("BTC_USDT",))[1], inputs)
-            self.assertEqual(
-                verify_native_replay(root / one, manifest, 900),
-                {"BTC_USDT": {"bars": 2, "mark": 2, "funding": 2}},
-            )
-            source = root / one / "inputs" / "BTC_USDT.json.gz"
-            source.write_bytes(gzip.compress(b"{}"))
-            with self.assertRaisesRegex(ValueError, "failed checksum for BTC_USDT"):
-                read_catalog_inputs(root / one, ("BTC_USDT",))

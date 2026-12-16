@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .execution import CAPITAL, STEP, ZERO, Contract
 from .gate import (
     FUNDING_CLOCK_SKEW,
     GateError,
@@ -21,13 +22,7 @@ from .gate import (
     number,
 )
 from .performance import equity_risk, performance
-from .portfolio import (
-    CAPITAL,
-    STEP,
-    ZERO,
-    Contract,
-    PortfolioSignals,
-)
+from .portfolio import PortfolioSignals
 
 if TYPE_CHECKING:
     from .strategy_imports import PaperSession
@@ -261,8 +256,14 @@ class ShadowStore:
             ]
 
     def record_backtest(self, result: dict) -> dict:
-        run_id, created = uuid.uuid4().hex, current_ms()
-        result = {**result, "id": run_id}
+        result = {**result, "id": uuid.uuid4().hex}
+        with closing(self.connect()) as conn, conn:
+            self._insert_report(conn, result)
+        return result
+
+    @staticmethod
+    def _insert_report(conn: sqlite3.Connection, result: dict) -> None:
+        created = current_ms()
         summary = {
             field: result.get(field)
             for field in (
@@ -277,12 +278,10 @@ class ShadowStore:
             )
         }
         summary["created"] = created
-        with closing(self.connect()) as conn, conn:
-            conn.execute(
-                "INSERT INTO backtest_results VALUES (?,?,?,?)",
-                (run_id, created, dumps(summary), dumps(result)),
-            )
-        return result
+        conn.execute(
+            "INSERT INTO backtest_results VALUES (?,?,?,?)",
+            (result["id"], created, dumps(summary), dumps(result)),
+        )
 
     def backtests(
         self, strategy: str | None = None, scenario: str | None = None
@@ -327,9 +326,11 @@ class ShadowStore:
         report = self.backtest(run_id)
         return report.get("performance", {}) if report else {}
 
-    def record_batch(self, batch: dict) -> None:
-        """Keep comparison outcomes, including stopped and unsuccessful variants."""
+    def record_batch(self, batch: dict, report: dict | None = None) -> None:
+        """Commit the report and the comparison item pointing to it together."""
         with closing(self.connect()) as conn, conn:
+            if report is not None:
+                self._insert_report(conn, report)
             conn.execute(
                 "INSERT INTO backtest_batches VALUES (?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET summary=excluded.summary",
@@ -703,7 +704,7 @@ class ShadowRun:
             return quantity
         price, depth = quote
         qty = self.specs[symbol].size(
-            min(depth, abs(quantity)).copy_sign(quantity) * price, price
+            min(depth, abs(quantity)).copy_sign(quantity) * price, price, symbol=symbol
         )
         if qty:
             level = (symbol, "ask" if quantity > 0 else "bid")
@@ -787,13 +788,15 @@ class ShadowRun:
         observed = min(abs(size) * spec.multiplier, abs(order.remaining)).copy_sign(
             order.remaining
         )
-        first = spec.size(observed * order.price, order.price)
+        first = spec.size(observed * order.price, order.price, symbol=order.symbol)
         hedge_quote = self.quote(order.hedge, -first, now) if first else None
         if not first or hedge_quote is None:
             return
         hedge_price, _ = hedge_quote
         hedged = self.specs[order.hedge].size(
-            abs(first) * order.hedge_per_base * hedge_price, hedge_price
+            abs(first) * order.hedge_per_base * hedge_price,
+            hedge_price,
+            symbol=order.hedge,
         )
         if not hedged:
             return
@@ -882,7 +885,7 @@ class ShadowRun:
                 )
                 return
             price, depth = quote
-            quantity = self.specs[symbol].size(notional, price)
+            quantity = self.specs[symbol].size(notional, price, symbol=symbol)
             reduction = reductions.get(symbol, ZERO)
             reserved = (
                 abs(reduction) if preflight and reduction * quantity > 0 else ZERO

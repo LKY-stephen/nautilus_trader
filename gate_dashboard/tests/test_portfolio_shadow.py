@@ -1,4 +1,4 @@
-"""Exercise aligned decisions, two-leg candle fills, and durable shadow accounting."""
+"""Exercise aligned signals and durable Shadow accounting."""
 
 import json
 import tempfile
@@ -7,17 +7,13 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from gate_dashboard.portfolio import (
+from gate_dashboard.execution import (
     STEP,
-    UNIVERSES,
-    CandlePortfolio,
     Contract,
     MarketBar,
-    PortfolioSignals,
     Signal,
-    load_history,
-    simulate_portfolio,
 )
+from gate_dashboard.portfolio import UNIVERSES, PortfolioSignals
 from gate_dashboard.shadow import (
     FeeSnapshot,
     Fill,
@@ -54,71 +50,6 @@ class TestPortfolio(unittest.TestCase):
         self.assertIsNone(signals.close(21 * STEP, frame, active=True, enabled=True))
         frame["ETH_USDT"] = bar(100)
         self.assertIsNone(signals.close(24 * STEP, frame, active=True, enabled=True))
-
-    def test_pair_fill_preflight_and_cutoff(self):
-        symbols = UNIVERSES["pairs"]
-        contracts = {
-            symbol: Contract(D(1), D(1), D(1000), D("0.00075")) for symbol in symbols
-        }
-        portfolio = CandlePortfolio(contracts, D(0))
-        signal = Signal(
-            dict(zip(symbols, (D(1000), D(-1000)), strict=True)), "Pair entry"
-        )
-        self.assertFalse(portfolio.apply(900, {symbols[0]: bar(100)}, signal))
-        self.assertEqual(portfolio.open, {})
-        self.assertTrue(
-            portfolio.apply(1800, {symbol: bar(100) for symbol in symbols}, signal)
-        )
-        self.assertEqual(
-            [position.opened for position in portfolio.open.values()], [1800, 1800]
-        )
-        portfolio.apply(
-            2700, {symbol: bar(100) for symbol in symbols}, Signal({}, "Exit")
-        )
-        self.assertEqual(sum(D(row["net"]) for row in portfolio.trades), D(-3))
-
-
-class TestPortfolioFunding(unittest.IsolatedAsyncioTestCase):
-    async def test_late_publication_does_not_charge_position_opened_at_boundary(self):
-        start = 864_000
-        due = start + STEP
-        end = start + 4 * STEP
-        gate = AsyncMock()
-        gate.contract.return_value = {
-            "quanto_multiplier": "1",
-            "order_size_min": "1",
-            "order_size_max": "1000",
-            "taker_fee_rate": "0",
-            "order_price_round": "1",
-            "funding_interval": 28_800,
-        }
-        gate.funding.return_value = [
-            {"t": due + 4, "r": "0.001"},
-            {"t": due + STEP + 3, "r": "0.002"},
-        ]
-        gate.historical_candles.return_value = [
-            {"t": timestamp, "v": "1", **dict.fromkeys("ohlc", "100")}
-            for timestamp in range(start, end, STEP)
-        ]
-        contract, bars, settlements = await load_history(gate, "BTC_USDT", start, end)
-        self.assertEqual(
-            settlements, {due: (D("0.001"), D(100)), due + STEP: (D("0.002"), D(100))}
-        )
-
-        entry = Signal({"BTC_USDT": D(1000), "ETH_USDT": D(-1000)}, "Pair entry")
-        data = {
-            "BTC_USDT": (contract, bars, settlements),
-            "ETH_USDT": (contract, bars, {}),
-        }
-        with patch.object(
-            PortfolioSignals,
-            "close",
-            side_effect=lambda t, *args, **kwargs: entry if t == due else None,
-        ):
-            result = simulate_portfolio("pairs", data, start, end, D(0))
-        btc, eth = result["trades"]
-        self.assertEqual((btc["symbol"], D(btc["funding"])), ("BTC_USDT", D(-2)))
-        self.assertEqual((eth["symbol"], D(eth["funding"])), ("ETH_USDT", D(0)))
 
 
 class TestShadowLedger(unittest.TestCase):

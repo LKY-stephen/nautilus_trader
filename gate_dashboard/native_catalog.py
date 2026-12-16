@@ -12,36 +12,105 @@ from nautilus_trader.model import (
     BarType,
     FundingRateUpdate,
     MarkPriceUpdate,
-    Price,
-    Quantity,
 )
 from nautilus_trader.persistence import ParquetDataCatalog
 
-from .nautilus_node import BY_SYMBOL, make_instrument
-
-NS = 1_000_000_000
-
-
-def _price(number: Decimal, precision: int) -> Price:
-    price = Price.from_str(f"{number:.{precision}f}")
-    if price.as_decimal() != number:
-        raise ValueError("Unrepresentable Gate price")
-    return price
+from .execution import NS, SLIPPAGE, Contract, MarketBar
+from .instruments import as_price, as_quantity, make_instrument
 
 
 def perpetual(symbol: str, contract, observed_ns: int):
     """Create the same instrument for catalog and streaming replays."""
     return make_instrument(
-        {
-            "name": symbol,
-            "order_price_round": str(contract.tick),
-            "quanto_multiplier": str(contract.multiplier),
-            "order_size_min": str(contract.minimum),
-            "order_size_max": str(contract.maximum),
-            "enable_decimal": contract.fractional,
-        },
-        observed_ns=observed_ns,
+        {"name": symbol, **contract.to_spec()}, observed_ns=observed_ns
     )
+
+
+def _bar_type(identifier: object, step: int) -> str:
+    interval = "30-SECOND" if step == 30 else f"{step // 60}-MINUTE"
+    return f"{identifier}-{interval}-LAST-EXTERNAL"
+
+
+def _records(symbol, contract, bars, funding, step):
+    if not bars:
+        raise ValueError(f"Missing market bars for {symbol}")
+    if not contract.tick:
+        raise ValueError(f"Missing price increment for catalog instrument {symbol}")
+    instrument = perpetual(symbol, contract, min(bars) * NS)
+    bar_type = BarType.from_str(_bar_type(instrument.id, step))
+    if any(None in (bar.high, bar.low, bar.volume) for bar in bars.values()):
+        raise ValueError(f"Missing OHLCV values for catalog instrument {symbol}")
+    prices = (
+        value
+        for bar in bars.values()
+        for value in (bar.open, bar.high, bar.low, bar.close)
+    )
+    precision = max(
+        instrument.price_precision,
+        max(-value.normalize().as_tuple().exponent for value in prices),
+    )
+    volume_precision = max(
+        instrument.size_precision,
+        max(-bar.volume.normalize().as_tuple().exponent for bar in bars.values()),
+    )
+    records = []
+    for t, bar in sorted(bars.items()):
+        ts = (t + step) * NS
+        records.append(
+            Bar(
+                bar_type,
+                as_price(bar.open, precision),
+                as_price(bar.high, precision),
+                as_price(bar.low, precision),
+                as_price(bar.close, precision),
+                as_quantity(bar.volume, volume_precision),
+                ts,
+                ts,
+            )
+        )
+    marks, rates = [], []
+    if funding:
+        mark_precision = max(
+            instrument.price_precision,
+            max(-mark.normalize().as_tuple().exponent for _, mark in funding.values()),
+        )
+        marks = [
+            MarkPriceUpdate(
+                instrument.id,
+                as_price(mark, mark_precision),
+                t * NS,
+                t * NS,
+            )
+            for t, (_, mark) in sorted(funding.items())
+        ]
+        rates = [
+            FundingRateUpdate(
+                instrument.id, rate, t * NS, t * NS, next_funding_ns=t * NS
+            )
+            for t, (rate, _) in sorted(funding.items())
+        ]
+    return instrument, records, marks, rates
+
+
+def portfolio_inputs(data: dict) -> tuple[dict[str, bytes], dict]:
+    inputs, manifest = {}, {}
+    for symbol, (contract, bars, funding) in data.items():
+        payload = {
+            "contract": contract.to_spec(),
+            "bars": [
+                (t, bar.open, bar.close, bar.high, bar.low, bar.volume)
+                for t, bar in sorted(bars.items())
+            ],
+            "funding": [(t, rate, mark) for t, (rate, mark) in sorted(funding.items())],
+        }
+        encoded = json.dumps(payload, default=str, separators=(",", ":")).encode()
+        inputs[symbol] = encoded
+        manifest[symbol] = {
+            "bars": len(bars),
+            "funding": len(funding),
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+    return inputs, manifest
 
 
 def write_catalog(
@@ -53,6 +122,7 @@ def write_catalog(
     step: int,
     *,
     inputs: dict[str, bytes],
+    slippage: Decimal = SLIPPAGE,
 ) -> str:
     description = {
         "schema": 3,
@@ -61,6 +131,8 @@ def write_catalog(
         "step": step,
         "contracts": manifest,
     }
+    if slippage != SLIPPAGE:
+        description["slippage_rate"] = format(slippage, "f")
     manifest_bytes = json.dumps(
         description, sort_keys=True, separators=(",", ":")
     ).encode()
@@ -77,77 +149,14 @@ def write_catalog(
         source.mkdir()
         catalog = ParquetDataCatalog(str(directory))
         for symbol, (contract, bars, funding) in data.items():
-            if not contract.tick:
-                raise ValueError(
-                    f"Missing price increment for catalog instrument {symbol}"
-                )
-            instrument = perpetual(symbol, contract, min(bars) * NS)
+            instrument, records, marks, rates = _records(
+                symbol, contract, bars, funding, step
+            )
             catalog.write_instruments([instrument])
-            bar_type = BarType.from_str(
-                f"{instrument.id}-{step // 60}-MINUTE-LAST-EXTERNAL"
-            )
-            if any(None in (bar.high, bar.low, bar.volume) for bar in bars.values()):
-                raise ValueError(
-                    f"Missing OHLCV values for catalog instrument {symbol}"
-                )
-            prices = (
-                value
-                for bar in bars.values()
-                for value in (bar.open, bar.high, bar.low, bar.close)
-            )
-            precision = max(
-                instrument.price_precision,
-                max(-value.normalize().as_tuple().exponent for value in prices),
-            )
-            volume_precision = max(
-                instrument.size_precision,
-                max(
-                    -bar.volume.normalize().as_tuple().exponent for bar in bars.values()
-                ),
-            )
-            records = []
-            for t, bar in sorted(bars.items()):
-                ts = (t + step) * NS
-                records.append(
-                    Bar(
-                        bar_type,
-                        _price(bar.open, precision),
-                        _price(bar.high, precision),
-                        _price(bar.low, precision),
-                        _price(bar.close, precision),
-                        Quantity.from_str(f"{bar.volume:.{volume_precision}f}"),
-                        ts,
-                        ts,
-                    )
-                )
             catalog.write_bars(records)
-            if funding:
-                mark_precision = max(
-                    instrument.price_precision,
-                    max(
-                        -mark.normalize().as_tuple().exponent
-                        for _, mark in funding.values()
-                    ),
-                )
-                catalog.write_mark_price_updates(
-                    [
-                        MarkPriceUpdate(
-                            instrument.id,
-                            _price(mark, mark_precision),
-                            t * NS,
-                            t * NS,
-                        )
-                        for t, (_, mark) in sorted(funding.items())
-                    ]
-                )
-                catalog.write_funding_rate_updates(
-                    [
-                        FundingRateUpdate(
-                            instrument.id, rate, t * NS, t * NS, next_funding_ns=t * NS
-                        )
-                        for t, (rate, _) in sorted(funding.items())
-                    ]
-                )
+            if rates:
+                catalog.write_mark_price_updates(marks)
+                catalog.write_funding_rate_updates(rates)
             (source / f"{symbol}.json.gz").write_bytes(
                 gzip.compress(inputs[symbol], mtime=0)
             )
@@ -182,108 +191,65 @@ def read_catalog_inputs(
     return description, inputs
 
 
-def verify_native_replay(path: Path, manifest: dict, step: int) -> dict:
-    """Replay archived inputs through BacktestNode and verify each native delivery count."""
-    from collections import Counter
-
-    from nautilus_trader.backtest import (
-        BacktestDataConfig,
-        BacktestEngineConfig,
-        BacktestNode,
-        BacktestRunConfig,
-        BacktestVenueConfig,
-    )
-    from nautilus_trader.common import DataActor, LoggerConfig, LogLevel
-    from nautilus_trader.execution import MakerTakerFeeModel
-    from nautilus_trader.model import (
-        AccountType,
-        BookType,
-        Currency,
-        NautilusDataType,
-        OmsType,
-    )
-    from nautilus_trader.persistence import DataCatalogConfig
-
-    class DeliveryCounter(DataActor):
-        def __init__(self) -> None:
-            super().__init__()
-            self.bars = Counter()
-            self.marks = Counter()
-            self.funding = Counter()
-
-        def on_start(self) -> None:
-            for symbol in manifest:
-                identifier = BY_SYMBOL[symbol]
-                self.subscribe_bars(
-                    BarType.from_str(f"{identifier}-{step // 60}-MINUTE-LAST-EXTERNAL")
-                )
-                self.subscribe_mark_prices(identifier)
-                self.subscribe_funding_rates(identifier)
-
-        def on_bar(self, bar) -> None:
-            self.bars[str(bar.bar_type.instrument_id)] += 1
-
-        def on_mark_price(self, mark) -> None:
-            self.marks[str(mark.instrument_id)] += 1
-
-        def on_funding_rate(self, funding) -> None:
-            self.funding[str(funding.instrument_id)] += 1
-
-    catalog = DataCatalogConfig(path=str(path))
-    ids = [BY_SYMBOL[symbol] for symbol in manifest]
-    data = [
-        BacktestDataConfig(
-            data_type=NautilusDataType.Bar,
-            catalog=catalog,
-            bar_types=[f"{i}-{step // 60}-MINUTE-LAST-EXTERNAL" for i in ids],
-        )
-    ]
-    data.extend(
-        BacktestDataConfig(data_type=kind, catalog=catalog, instrument_ids=ids)
-        for kind in (
-            NautilusDataType.MarkPriceUpdate,
-            NautilusDataType.FundingRateUpdate,
-        )
-    )
-    venue = BacktestVenueConfig(
-        name="GATE_IO",
-        oms_type=OmsType.NETTING,
-        account_type=AccountType.MARGIN,
-        book_type=BookType.L1_MBP,
-        starting_balances=["10000 USDT"],
-        base_currency=Currency.from_str("USDT"),
-        fee_model=MakerTakerFeeModel(Decimal(0), Decimal(0)),
-    )
-    config = BacktestRunConfig(
-        venues=[venue],
-        data=data,
-        engine=BacktestEngineConfig(logging=LoggerConfig(stdout_level=LogLevel.OFF)),
-        raise_exception=True,
-        dispose_on_completion=False,
-    )
-    node = BacktestNode([config])
-    actor = DeliveryCounter()
-    try:
-        node.build()
-        node.add_actor(config.id, actor)
-        node.run()
-        delivery = {
-            symbol: {
-                "bars": actor.bars[str(BY_SYMBOL[symbol])],
-                "mark": actor.marks[str(BY_SYMBOL[symbol])],
-                "funding": actor.funding[str(BY_SYMBOL[symbol])],
-            }
-            for symbol in manifest
+def load_catalog(
+    path: Path, symbols: tuple[str, ...], step: int
+) -> tuple[dict, dict, dict]:
+    """Bind each native record to the checksummed inputs before passing it to Rust."""
+    description, inputs = read_catalog_inputs(path, symbols)
+    if description["step"] != step:
+        raise ValueError("Catalog bars use an unsupported interval")
+    data = {}
+    for symbol, encoded in inputs.items():
+        payload = json.loads(encoded)
+        bars = {
+            t: MarketBar(*(Decimal(v) for v in values))
+            for t, *values in payload["bars"]
         }
-        for symbol, expected in manifest.items():
-            if delivery[symbol] != {
-                "bars": expected["bars"],
-                "mark": expected["funding"],
-                "funding": expected["funding"],
-            }:
-                raise ValueError(
-                    f"Nautilus native replay differs from the Gate input manifest for {symbol}"
-                )
-        return delivery
-    finally:
-        node.dispose()
+        funding = {
+            t: (Decimal(rate), Decimal(mark)) for t, rate, mark in payload["funding"]
+        }
+        counts = description["contracts"][symbol]
+        if len(bars) != counts["bars"] or len(funding) != counts["funding"]:
+            raise ValueError(f"Records disagree with the catalog manifest for {symbol}")
+        data[symbol] = Contract.parse(payload["contract"]), bars, funding
+    if description["schema"] == 2:
+        # This version omitted the funding boundary in Parquet.
+        return description, data, {}
+
+    catalog = ParquetDataCatalog(str(path))
+    native = {}
+    for instrument in catalog.instruments():
+        symbol = str(instrument.raw_symbol)
+        if symbol in native or symbol not in data:
+            raise ValueError("Instruments disagree with the catalog manifest")
+        native[symbol] = instrument, [], [], []
+    if native.keys() != data.keys():
+        raise ValueError("Missing instrument in catalog manifest")
+    by_id = {rows[0].id: rows for rows in native.values()}
+    for index, query in enumerate(
+        (
+            catalog.query_bars,
+            catalog.query_mark_price_updates,
+            catalog.query_funding_rate_updates,
+        ),
+        start=1,
+    ):
+        for row in query():
+            identifier = row.bar_type.instrument_id if index == 1 else row.instrument_id
+            if identifier not in by_id:
+                raise ValueError("Unexpected instrument outside catalog manifest")
+            by_id[identifier][index].append(row)
+    for symbol, values in data.items():
+        expected = _records(symbol, *values, step)
+        actual = native[symbol]
+        if actual[0].to_dict() != expected[0].to_dict() or any(
+            len(rows) != len(wanted)
+            or any(
+                a.to_dict() != b.to_dict() for a, b in zip(rows, wanted, strict=True)
+            )
+            for rows, wanted in zip(actual[1:], expected[1:], strict=True)
+        ):
+            raise ValueError(
+                f"Parquet records disagree with the catalog manifest for {symbol}"
+            )
+    return description, data, native

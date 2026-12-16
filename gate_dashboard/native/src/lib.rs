@@ -18,6 +18,7 @@
 mod targets;
 pub mod venue;
 
+use nautilus_model::{instruments::CryptoPerpetual, types::Currency};
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 
@@ -195,34 +196,54 @@ impl Comparison {
     }
 }
 
-/// Number of completed ranges used by the pullback entry guard.
-pub const RISK_WINDOW: usize = 24;
+/// Duration of a pullback bar in seconds.
+pub const RSI_STEP: u64 = 300;
 
-/// Compare the current range with the preceding observations only.
-pub fn volatile(range: Decimal, history: impl ExactSizeIterator<Item = Decimal>) -> bool {
-    history.len() < RISK_WINDOW
-        || range
-            > Decimal::new(3, 3)
-                .max(history.sum::<Decimal>() * Decimal::from(3) / Decimal::from(RISK_WINDOW))
+/// Standalone scripts can have a different Nautilus extension loaded. Recreate
+/// the instrument once in this runtime without crossing PyO3 type registries.
+#[pyfunction]
+fn import_perpetual(payload: &str, base: &str) -> PyResult<CryptoPerpetual> {
+    if base.is_empty() || !base.chars().all(char::is_alphanumeric) {
+        return Err(PyValueError::new_err("Invalid Gate base currency"));
+    }
+    let currency = Currency::get_or_create_crypto(base);
+    let contract: CryptoPerpetual =
+        serde_json::from_str(payload).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    if currency != contract.base_currency {
+        return Err(PyValueError::new_err("Gate base currency mismatch"));
+    }
+    Ok(contract)
 }
 
+/// Return signed underlying units for tape consumers using the venue's sizing rules.
 #[pyfunction]
-fn shock(range: &str, history: Vec<String>) -> PyResult<bool> {
-    let parse = |text: &str| {
-        Decimal::from_str_exact(text).map_err(|e| PyValueError::new_err(e.to_string()))
+fn underlying_size(instrument: CryptoPerpetual, notional: &str, price: &str) -> PyResult<String> {
+    let calculate = || -> anyhow::Result<Decimal> {
+        let amount = Decimal::from_str_exact(notional)?;
+        let price = Decimal::from_str_exact(price)?;
+        let Some(size) = venue::size(&instrument, price, amount.abs())? else {
+            return Ok(Decimal::ZERO);
+        };
+        let units = size.as_decimal() * instrument.multiplier.as_decimal();
+        Ok(if amount.is_sign_negative() {
+            -units
+        } else {
+            units
+        })
     };
-    let values = history
-        .iter()
-        .rev()
-        .take(RISK_WINDOW)
-        .map(|s| parse(s))
-        .collect::<PyResult<Vec<_>>>()?;
-    Ok(volatile(parse(range)?, values.into_iter()))
+    calculate()
+        .map(|v| v.to_string())
+        .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 #[pymodule]
 fn _gate_manager(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(shock, module)?)?;
+    module.add("version", nautilus_core::consts::NAUTILUS_VERSION)?;
+    module.add("CAPITAL", venue::CAPITAL)?;
+    module.add("LEG_CAP", venue::LEG_CAP)?;
+    module.add("RSI_STEP", RSI_STEP)?;
+    module.add_function(wrap_pyfunction!(import_perpetual, module)?)?;
+    module.add_function(wrap_pyfunction!(underlying_size, module)?)?;
     module.add_class::<Comparison>()?;
     module.add_class::<targets::TargetAccount>()
 }
@@ -236,7 +257,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use rstest::rstest;
+    use nautilus_model::types::{Price, Quantity};
+    use rstest::{fixture, rstest};
 
     use super::*;
 
@@ -276,10 +298,9 @@ mod tests {
         });
     }
 
-    #[rstest]
-    fn test_spread_rounds_outward() {
-        use nautilus_model::{instruments::CryptoPerpetual, types::Price};
-        let contract: CryptoPerpetual = serde_json::from_str(
+    #[fixture]
+    fn contract() -> CryptoPerpetual {
+        serde_json::from_str(
             r#"{
             "id":"BTC_USDT-PERP.GATE_IO","raw_symbol":"BTC_USDT","base_currency":"BTC",
             "quote_currency":"USDT","settlement_currency":"USDT","is_inverse":false,
@@ -288,7 +309,30 @@ mod tests {
             "max_quantity":"5000","min_quantity":"1","ts_event":1,"ts_init":1
         }"#,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[rstest]
+    fn test_quote_depth_and_sizing_respect_fractional_step(mut contract: CryptoPerpetual) {
+        contract.size_increment = Quantity::from("0.1");
+        contract.min_quantity = Some(contract.size_increment);
+        contract.size_precision = 1;
+        let quote = venue::quote(&contract, Price::from("100.0"), Decimal::ZERO, 1).unwrap();
+        assert_eq!(quote.ask_size.precision, 1);
+        assert_eq!(quote.bid_size.precision, 1);
+        assert_eq!(quote.ask_size.as_decimal(), Decimal::from(5000));
+        assert_eq!(
+            underlying_size(contract.clone(), "-0.59", "100")
+                .unwrap()
+                .parse::<Decimal>()
+                .unwrap(),
+            Decimal::new(-5, 3)
+        );
+        assert!(underlying_size(contract, "1", "0").is_err());
+    }
+
+    #[rstest]
+    fn test_spread_rounds_outward(contract: CryptoPerpetual) {
         let quote = venue::quote(&contract, Price::from("100.0"), Decimal::new(2, 4), 1).unwrap();
         assert_eq!(quote.ask_price, Price::from("100.1"));
         assert_eq!(quote.bid_price, Price::from("99.9"));

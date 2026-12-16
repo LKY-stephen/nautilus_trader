@@ -5,13 +5,13 @@ import hashlib
 import json
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_DOWN, Decimal
 from itertools import pairwise
 from pathlib import Path
 from statistics import fmean, pstdev
 
-from .gate import FUNDING_CLOCK_SKEW, UNIVERSE, GateError, GateRest, current_ms, number
+from .gate import FUNDING_CLOCK_SKEW, UNIVERSE, GateError, GateRest, number
 
 STEP = 900
 HOUR = 3600
@@ -68,6 +68,16 @@ class Contract:
             number(payload.get("order_price_round")),
             payload.get("enable_decimal") is True,
         )
+
+    @classmethod
+    def historical(cls, payload: dict) -> "Contract":
+        """Use whole contracts when the archived decimal minimum was truncated to zero."""
+        if (
+            payload.get("enable_decimal") is True
+            and number(payload.get("order_size_min")) == 0
+        ):
+            payload = {**payload, "order_size_min": "1", "enable_decimal": False}
+        return cls.parse(payload)
 
     def size(self, notional: Decimal, price: Decimal) -> Decimal:
         contracts = min(abs(notional) / price / self.multiplier, self.maximum)
@@ -199,182 +209,163 @@ class PortfolioSignals:
 
 
 async def load_history(
-    gate: GateRest, symbol: str, start: int, end: int
+    gate: GateRest, symbol: str, start: int, end: int, *, step: int = STEP
 ) -> tuple[Contract, dict, dict]:
+    """Load either CLI study with the same validation and scheduled funding boundaries."""
+    from .scenarios import FIVE_MINUTES, candle
+
+    bar_interval, mark_interval, mark_step = {
+        FIVE_MINUTES: ("5m", "1h", HOUR),
+        STEP: ("15m", "15m", STEP),
+    }[step]
     warmup = start - 3 * DAY
     spec = await gate.contract(symbol)
-    contract = Contract.parse(spec)
+    contract = Contract.historical(spec)
     interval = int(spec["funding_interval"])
-    if interval <= 0 or interval % STEP:
+    if interval <= 0 or interval % mark_step:
         raise GateError(f"Unsupported funding interval for {symbol}")
     bars = {}
-    for first in range(warmup, end, 1850 * STEP):
-        rows = await gate.historical_candles(
-            symbol, "15m", first, min(end, first + 1850 * STEP)
-        )
+    for first in range(warmup, end, 1850 * step):
+        last = min(end, first + 1850 * step)
+        rows = await gate.historical_candles(symbol, bar_interval, first, last)
         for row in rows:
-            opening, close, volume, high, low = (
-                number(row.get(field)) for field in ("o", "c", "v", "h", "l")
-            )
-            if all(
-                value is not None and value > 0
-                for value in (opening, close, volume, high, low)
-            ):
-                if not low <= min(opening, close) <= max(opening, close) <= high:
-                    raise GateError(f"Invalid candle bounds for {symbol}")
-                bars[int(row["t"])] = MarketBar(opening, close, high, low, volume)
-    if not bars:
-        raise GateError(f"No traded candles for {symbol}")
+            t = int(row["t"])
+            if not first <= t < last or t % step or t in bars:
+                raise GateError(f"Invalid candle time for {symbol}")
+            bar = candle(symbol, t, *(str(row[k]) for k in "ohlcv"))
+            if bar.volume:
+                bars[t] = bar
+    if not bars or (step == FIVE_MINUTES and len(bars) != (end - warmup) // step):
+        raise GateError(f"Missing traded candles for {symbol}")
     funding = {}
-    # Keep each request comfortably below Gate's endpoint limits, even at hourly settlement.
+    # Each page fits Gate's funding limit even with hourly settlement.
     for first in range(start, end, 3 * DAY):
         last = min(end, first + 3 * DAY)
         rates, marks = await asyncio.gather(
             gate.funding(symbol, first, last),
-            gate.historical_candles(symbol, "15m", first - STEP, last, mark=True),
+            gate.historical_candles(
+                symbol, mark_interval, first - mark_step, last, mark=True
+            ),
         )
-        at = {int(row["t"]) + STEP: number(row["c"]) for row in marks}
+        at = {int(row["t"]) + mark_step: number(row["c"]) for row in marks}
         for row in rates:
             t, rate = int(row["t"]), number(row["r"])
-            boundary = t // STEP * STEP
+            boundary = t // mark_step * mark_step
             mark = at.get(boundary)
-            if (
-                first <= t < last
+            if not (
+                first <= boundary <= t < last
                 and t - boundary <= FUNDING_CLOCK_SKEW
                 and rate is not None
                 and mark is not None
                 and mark > 0
             ):
-                if boundary in funding and funding[boundary] != (rate, mark):
-                    raise GateError(
-                        f"Conflicting funding rates for {symbol} at {boundary}"
-                    )
-                funding[boundary] = (rate, mark)
-    times = sorted(funding)
-    if (
-        not times
-        or times[0] - start > interval
-        or end - times[-1] > interval
-        or any(
-            next_time - time > interval + FUNDING_CLOCK_SKEW
-            for time, next_time in pairwise(times)
-        )
+                raise GateError(f"Invalid settlement for {symbol} at {boundary}")
+            if funding.setdefault(boundary, (rate, mark)) != (rate, mark):
+                raise GateError(f"Conflicting funding for {symbol} at {boundary}")
+    if not funding or any(
+        b - a > interval for a, b in pairwise([start, *sorted(funding), end])
     ):
-        raise GateError(
-            f"Funding or mark history has a missing settlement for {symbol}"
-        )
+        raise GateError(f"Missing settlement for {symbol}")
     return contract, bars, funding
 
 
-@dataclass
+@dataclass(frozen=True)
 class Position:
-    quantity: Decimal
-    entry: Decimal
-    fee: Decimal
     opened: int
-    group: int
-    funding: Decimal = ZERO
 
 
 class CandlePortfolio:
+    """Compatibility facade for the Nautilus target strategy and simulated exchange."""
+
     def __init__(
         self, contracts: dict[str, Contract], slippage: Decimal = SLIPPAGE
     ) -> None:
-        self.contracts = contracts
-        self.slippage = slippage
-        self.open: dict[str, Position] = {}
-        self.trades = []
-        self.balance = CAPITAL
-        self.group = 0
+        from .native import manager
+        from .native_catalog import perpetual
+
+        specs = []
+        for symbol, contract in contracts.items():
+            # Old in-memory studies predate the tick field. Catalogs require Gate terms.
+            if contract.tick is None:
+                contract = replace(contract, tick=Decimal("0.00000001"))
+            instrument = perpetual(symbol, contract, 0)
+            specs.append(
+                (json.dumps(instrument.to_dict()), format(contract.taker, "f"))
+            )
+        self.venue = manager().TargetAccount(specs, format(slippage, "f"))
         self.rejected = 0
+        self.snapshots = {}
 
-    def price(self, raw: Decimal, delta: Decimal) -> Decimal:
-        return raw * (1 + self.slippage.copy_sign(delta))
+    @property
+    def open(self) -> dict[str, Position]:
+        return {s: Position(t) for s, t in self.venue.opened().items()}
 
-    def close_leg(self, timestamp: int, symbol: str, raw: Decimal, reason: str) -> None:
-        leg = self.open.pop(symbol)
-        exit_price = self.price(raw, -leg.quantity)
-        fee = leg.fee + abs(leg.quantity) * exit_price * self.contracts[symbol].taker
-        gross = leg.quantity * (exit_price - leg.entry)
-        net = gross - fee + leg.funding
-        self.balance += net
-        self.trades.append(
-            {
-                "symbol": symbol,
-                "side": "Long" if leg.quantity > 0 else "Short",
-                "group": leg.group,
-                "opened": leg.opened,
-                "closed": timestamp,
-                "entry": str(leg.entry),
-                "exit": str(exit_price),
-                "fee": str(fee),
-                "gross": str(gross),
-                "funding": str(leg.funding),
-                "net": str(net),
-                "reason": reason,
-            }
-        )
+    @property
+    def trades(self) -> list[dict]:
+        return json.loads(self.venue.trades())
 
     def apply(self, timestamp: int, frame: dict, signal: Signal) -> bool:
-        prices = {
-            symbol: frame[symbol].open
-            for symbol in signal.notionals.keys() | self.open.keys()
-            if symbol in frame
-        }
-        if prices.keys() != signal.notionals.keys() | self.open.keys():
-            self.rejected += 1
-            return False
-        entries = {}
-        for symbol, notional in signal.notionals.items():
-            entry = self.price(prices[symbol], notional)
-            qty = self.contracts[symbol].size(notional, entry)
-            if not qty or abs(abs(qty) * entry - abs(notional)) > abs(
-                notional
-            ) * Decimal("0.10"):
-                self.rejected += 1
-                return False
-            entries[symbol] = (qty, entry)
-        for symbol, leg in list(self.open.items()):
-            target = signal.notionals.get(symbol, ZERO)
-            if (
-                target
-                and leg.quantity * target > 0
-                and abs(leg.quantity * prices[symbol] - target)
-                <= abs(target) * Decimal("0.10")
-            ):
-                entries.pop(symbol)
-            else:
-                self.close_leg(timestamp, symbol, prices[symbol], signal.reason)
-        if entries:
-            self.group += 1
-        for symbol, (qty, price) in entries.items():
-            fee = abs(qty) * price * self.contracts[symbol].taker
-            self.open[symbol] = Position(qty, price, fee, timestamp, self.group)
-        return bool(entries)
-
-    def equity(self, marks: dict[str, Decimal]) -> Decimal:
-        return self.balance + sum(
-            leg.quantity * (marks[symbol] - leg.entry)
-            + leg.funding
-            - leg.fee
-            - abs(leg.quantity) * marks[symbol] * self.contracts[symbol].taker
-            for symbol, leg in self.open.items()
+        # A decision from the previous completed candle first sees this open
+        # after settlement. Close replaced legs before submitting new entries.
+        entered = self.venue.apply(
+            timestamp * NS + 1,
+            {s: format(b.open, "f") for s, b in frame.items()},
+            {s: format(v, "f") for s, v in signal.notionals.items()},
+            signal.reason,
         )
+        if entered is None:
+            self.rejected += 1
+        else:
+            self.capture(timestamp)
+        return bool(entered)
+
+    def capture(self, timestamp: int) -> None:
+        self.snapshots[timestamp] = [
+            {"symbol": symbol, "quantity": qty, "price": price}
+            for symbol, qty, price in self.venue.holdings()
+        ]
+
+    def settle(self, t: int, data: dict) -> None:
+        payments = {
+            s: tuple(format(v, "f") for v in funding[t])
+            for s, (_, _, funding) in data.items()
+            if t in funding
+        }
+        if payments:
+            self.venue.settle(t * NS, payments)
+
+
+NS = 1_000_000_000
 
 
 def simulate_portfolio(
     strategy: str, data: dict, start: int, end: int, slippage: Decimal = SLIPPAGE
 ) -> dict:
     signals = PortfolioSignals(strategy)
-    account = CandlePortfolio(
-        {symbol: data[symbol][0] for symbol in signals.symbols}, slippage
-    )
-    marks = {}
+    portfolio = CandlePortfolio({s: data[s][0] for s in signals.symbols}, slippage)
+    try:
+        return _run_portfolio(strategy, data, start, end, signals, portfolio)
+    finally:
+        portfolio.venue.dispose()
+
+
+def _run_portfolio(
+    strategy: str,
+    data: dict,
+    start: int,
+    end: int,
+    signals: PortfolioSignals,
+    account: CandlePortfolio,
+) -> dict:
     peak, drawdown = CAPITAL, ZERO
     missing = 0
     curve, decisions = [], []
+    events = sorted(
+        {t for _, _, funding in data.values() for t in funding if start <= t < end}
+    )
+    payments = iter(events)
+    due = next(payments, None)
     pending = None
-    close_frame = {}
     depleted_at = None
     for t in range(start - 3 * DAY, end, STEP):
         frame = {
@@ -382,27 +373,26 @@ def simulate_portfolio(
             for symbol in signals.symbols
             if t in data[symbol][1]
         }
-        for symbol, leg in account.open.items():
-            if t in data[symbol][2]:
-                rate, mark = data[symbol][2][t]
-                leg.funding -= leg.quantity * mark * rate
-        if t >= start and len(frame) != len(signals.symbols):
-            missing += 1
-        if pending is not None and t >= start:
-            if len(frame) == len(signals.symbols):
-                opened = account.apply(t, frame, pending)
-                if opened and strategy == "pairs":
-                    signals.acknowledge_entry(t)
-            else:
-                account.rejected += 1
-        # Older saved catalogs retain the publication timestamp of delayed settlements.
-        for symbol, leg in account.open.items():
-            for observed in range(t + 1, t + FUNDING_CLOCK_SKEW + 1):
-                if observed in data[symbol][2]:
-                    rate, mark = data[symbol][2][observed]
-                    leg.funding -= leg.quantity * mark * rate
-        close_frame = frame
-        marks.update({symbol: bar.close for symbol, bar in frame.items()})
+        if t >= start:
+            if due == t:
+                account.settle(due, data)
+                due = next(payments, None)
+            if len(frame) != len(signals.symbols):
+                missing += 1
+                if pending is not None:
+                    account.rejected += 1
+            elif (
+                pending is not None
+                and account.apply(t, frame, pending)
+                and strategy == "pairs"
+            ):
+                signals.acknowledge_entry(t)
+            # Schema 2 archives may contain actual late publication timestamps.
+            while due is not None and due < t + STEP:
+                if not t < due <= t + FUNDING_CLOCK_SKEW:
+                    raise GateError(f"Invalid settlement timestamp {due}")
+                account.settle(due, data)
+                due = next(payments, None)
         pending = signals.close(
             t + STEP,
             frame,
@@ -415,37 +405,37 @@ def simulate_portfolio(
                     "t": t + STEP,
                     "reason": pending.reason,
                     "score": pending.score,
-                    "targets": {
-                        symbol: str(value)
-                        for symbol, value in pending.notionals.items()
-                    },
+                    "targets": {s: str(v) for s, v in pending.notionals.items()},
                 }
             )
-        if t >= start:
-            equity = account.equity(marks)
-            if (
-                equity <= 0
-                and depleted_at is None
-                and account.open.keys() <= frame.keys()
-            ):
-                depleted_at = t + STEP
-                pending = None
-                for symbol in list(account.open):
-                    account.close_leg(
-                        depleted_at, symbol, frame[symbol].close, "Capital exhausted"
-                    )
-                equity = account.balance
-            peak = max(peak, equity)
-            drawdown = max(drawdown, (peak - equity) / peak)
-            if (t + STEP) % HOUR == 0:
-                curve.append({"t": t + STEP, "c": str(equity)})
-    if any(symbol not in close_frame for symbol in account.open):
-        raise GateError("Final quotes missing for open portfolio exposure")
-    for symbol in list(account.open):
-        account.close_leg(end, symbol, close_frame[symbol].close, "End of data")
-    curve[-1] = {"t": end, "c": str(account.balance)}
-    drawdown = max(drawdown, (peak - account.balance) / peak)
+        if t < start:
+            continue
+        closed = t + STEP
+        prices = {s: format(b.close, "f") for s, b in frame.items()}
+        # Reserve the final nanoseconds for flattening before the next boundary.
+        equity = Decimal(account.venue.mark(closed * NS - 10, prices))
+        reason = None
+        if equity <= 0 and depleted_at is None and account.open.keys() <= frame.keys():
+            depleted_at = closed
+            pending = None
+            reason = "Capital exhausted"
+        elif closed == end:
+            reason = "End of data"
+        if reason and account.open:
+            if account.venue.apply(closed * NS - 4, prices, {}, reason) is None:
+                raise GateError("Final quotes missing for open portfolio exposure")
+            account.capture(closed)
+            equity = Decimal(account.venue.mark(closed * NS - 1, {}))
+        peak = max(peak, equity)
+        drawdown = max(drawdown, (peak - equity) / peak)
+        if closed % HOUR == 0 or closed == end:
+            curve.append({"t": closed, "c": str(equity)})
+    balance = Decimal(account.venue.finish())
     trades = account.trades
+    if balance != Decimal(curve[-1]["c"]) or balance != CAPITAL + sum(
+        Decimal(row["net"]) for row in trades
+    ):
+        raise GateError("Portfolio P&L does not reconcile with the exchange")
 
     def totals(items):
         return {
@@ -461,6 +451,8 @@ def simulate_portfolio(
     )
     return {
         "strategy": strategy,
+        "engine": "NautilusTrader BacktestEngine",
+        "fill_model": "Synthetic L1 at candle opens and closes with outward tick rounding",
         **({"depleted_at": depleted_at} if depleted_at is not None else {}),
         "symbol": LABELS[strategy],
         "start": start,
@@ -472,6 +464,10 @@ def simulate_portfolio(
         "trade_count": len(trades),
         "wins": sum(Decimal(row["net"]) > 0 for row in trades),
         "trades": trades,
+        "position_snapshots": [
+            {"t": t, "positions": positions}
+            for t, positions in account.snapshots.items()
+        ],
         "curve": curve,
         "decisions": decisions,
         "skipped": account.rejected,
@@ -484,38 +480,6 @@ def simulate_portfolio(
         if end - start == 90 * DAY
         else None,
     }
-
-
-async def run_portfolio_backtest(
-    gate: GateRest, strategy: str, days: int, *, catalog_root: Path | None = None
-) -> dict:
-    if strategy not in UNIVERSES or days not in {2, 7, 14, 90}:
-        raise ValueError("Choose a portfolio strategy and a 2, 7, 14, or 90 day window")
-    end = current_ms() // 1000 // HOUR * HOUR
-    start = end - days * DAY
-    symbols = UNIVERSES[strategy]
-    data = dict(
-        zip(
-            symbols,
-            await asyncio.gather(
-                *(load_history(gate, symbol, start, end) for symbol in symbols)
-            ),
-            strict=True,
-        )
-    )
-
-    def run():
-        inputs, manifest = portfolio_inputs(data)
-        catalog = None
-        if catalog_root:
-            from .native_catalog import write_catalog
-
-            catalog = catalog_root / write_catalog(
-                catalog_root, data, manifest, start, end, STEP, inputs=inputs
-            )
-        return portfolio_report(strategy, data, manifest, start, end, catalog)
-
-    return await asyncio.to_thread(run)
 
 
 def portfolio_inputs(data: dict) -> tuple[dict[str, bytes], dict]:

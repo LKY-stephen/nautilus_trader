@@ -1,0 +1,5 @@
+[plugins.gate_rsi]
+enabled = true
+
+[plugins.gate_portfolio]
+enabled = true

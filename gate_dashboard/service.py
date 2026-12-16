@@ -8,7 +8,8 @@ import secrets
 import signal
 import sqlite3
 import sys
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from dataclasses import asdict
 from decimal import Decimal
 from html import escape
 from pathlib import Path
@@ -27,6 +28,7 @@ from starlette.responses import (
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from .allocation_replay import backtest_plugin
 from .gate import (
     SYMBOLS,
     Credentials,
@@ -35,14 +37,23 @@ from .gate import (
     GateTestnet,
     current_ms,
     number,
+    settle_for,
 )
-from .research_worker import BacktestBusy, ResearchWorker
-from .scenarios import END, SCENARIOS
+from .native import worker_environment
+from .products import GateProduct
+from .research_worker import BacktestBusy, BacktestSpec, ResearchWorker
+from .scenarios import END, NATIVE_SCENARIOS, SCENARIOS
 from .settings import credentials_for, read_settings
 from .shadow import STOPPING, ShadowStore, dumps
-from .strategy_imports import PaperSession, StrategyRegistry, upload_name
+from .shadow_recovery import checkpoint_for, restore_account
+from .strategy_imports import (
+    PaperSession,
+    StrategyPlugin,
+    StrategyRegistry,
+    upload_name,
+)
 from .strategy_uploads import MAX_SCRIPT_BYTES, UploadStore, issue_upload_code
-from .testnet_journal import OrderJournal
+from .testnet_journal import OrderJournal, exclusive_lease
 
 STATIC = Path(__file__).with_name("static")
 LOG = logging.getLogger(__name__)
@@ -69,7 +80,23 @@ class NodeProcess:
         self.testnet_user_id = testnet_user_id
         self.expected_termination = False
 
-    async def start(self, *, smoke_cap: Decimal | None = None) -> None:
+    async def start(
+        self,
+        *,
+        smoke_cap: Decimal | None = None,
+        product: GateProduct = GateProduct.FUTURES,
+        symbol: str | None = None,
+    ) -> None:
+        if self.testnet_journal is not None and (
+            product != GateProduct.FUTURES or symbol
+        ):
+            raise ValueError("The testnet worker has a fixed instrument selection")
+        if symbol:
+            product.validate(symbol)
+            if product == GateProduct.FUTURES:
+                settle_for(symbol, public_history=True)
+        elif product != GateProduct.FUTURES:
+            raise ValueError("Select a Gate instrument")
         async with self.lock:
             if self.process and self.process.returncode is None:
                 if smoke_cap is not None:
@@ -82,14 +109,14 @@ class NodeProcess:
                 "state": "starting",
                 "quotes": 0,
                 "armed": smoke_cap is not None,
+                "product": product,
+                "symbols": [symbol] if symbol else [],
             }
             # Credentials belong to the API process and are never inherited by the public data worker.
-            env = {
-                key: value
-                for key, value in os.environ.items()
-                if not key.startswith("GATE_")
-            }
-            command = ["-m", "gate_dashboard.nautilus_node"]
+            env = worker_environment()
+            command = ["-m", "gate_dashboard.nautilus_node", "--product", product.value]
+            if symbol:
+                command.extend(("--symbol", symbol))
             if self.testnet_journal is not None:
                 if self.credentials is None:
                     self.info["state"] = "stopped"
@@ -164,15 +191,12 @@ class NodeProcess:
 
 
 class Dashboard:
-    def __init__(self, http: httpx.AsyncClient) -> None:
+    def __init__(self, http: httpx.AsyncClient, state_directory: Path) -> None:
         self.gate = GateRest(http)
         self.http = http
         self.fee_credentials = None
         self.testnet = None
         self.node = NodeProcess()
-        state_directory = Path(
-            os.environ.get("GATE_DASHBOARD_STATE", Path.home() / ".gate-dashboard")
-        )
         self.test_node = NodeProcess(
             testnet_journal=state_directory / "testnet.sqlite3",
         )
@@ -254,14 +278,27 @@ async def sample_equity(dashboard: Dashboard) -> None:
                     dashboard.shadow_store.append(
                         snapshot, "equity", {"equity": snapshot["equity"]}
                     )
-                except sqlite3.Error:
-                    LOG.exception("Missed equity sample")
+                except Exception:
+                    LOG.exception("Could not journal Shadow equity for %s", run.id)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    async with httpx.AsyncClient(timeout=12, follow_redirects=False) as http:
-        dashboard = app.state.dashboard = Dashboard(http)
+    state = Path(
+        os.environ.get("GATE_DASHBOARD_STATE", Path.home() / ".gate-dashboard")
+    )
+    state.mkdir(parents=True, exist_ok=True)
+    async with AsyncExitStack() as stack:
+        stack.enter_context(
+            exclusive_lease(
+                state / "shadow.lease.sqlite3",
+                "Another dashboard owns this Shadow journal",
+            )
+        )
+        http = await stack.enter_async_context(
+            httpx.AsyncClient(timeout=12, follow_redirects=False)
+        )
+        dashboard = app.state.dashboard = Dashboard(http, state)
         registry = app.state.strategies
         uploads = UploadStore(dashboard.shadow_store.path.parent)
         app.state.upload_code = issue_upload_code(uploads.path.parent)
@@ -272,20 +309,47 @@ async def lifespan(app):
                 LOG.exception("Uploaded strategy %s did not pass validation", name)
                 # Keep the saved source available for a corrected upload.
                 uploads.set_enabled(name, False)
+        for saved in dashboard.shadow_store.pending():
+            strategy = saved["strategy"]
+            try:
+                _resume_shadow(
+                    dashboard,
+                    registry.paper(strategy),
+                    strategy,
+                    saved["id"],
+                    automatic=True,
+                )
+            except Exception as exc:
+                LOG.exception("Could not resume Shadow run %s", saved["id"])
+                reason = (
+                    str(exc)
+                    if isinstance(exc, ValueError)
+                    else "Failed to restore Shadow account"
+                )
+                dashboard.shadow_store.interrupt(saved, reason)
         sampler = asyncio.create_task(sample_equity(dashboard))
         try:
             yield
         finally:
+            sampler.cancel()
+            for run in dashboard.shadows.values():
+                if not run.closed and run.state not in STOPPING:
+                    try:
+                        dashboard.shadow_store.suspend(run)
+                    except Exception:
+                        LOG.exception(
+                            "Failed to save Shadow run %s at shutdown", run.id
+                        )
+            for task in dashboard.shadow_tasks.values():
+                task.cancel()
             await dashboard.research.stop()
             await dashboard.node.stop()
             await dashboard.test_node.stop()
-            for run in dashboard.shadows.values():
-                if not run.closed:
-                    run.stop()
-            if dashboard.shadow_tasks:
-                await asyncio.wait(dashboard.shadow_tasks.values(), timeout=15)
-            sampler.cancel()
-            await asyncio.gather(sampler, return_exceptions=True)
+            _, unfinished = await asyncio.wait(
+                [sampler, *dashboard.shadow_tasks.values()], timeout=15
+            )
+            if unfinished:
+                LOG.warning("%d Shadow tasks did not stop in time", len(unfinished))
 
 
 async def index(request: Request):
@@ -294,12 +358,13 @@ async def index(request: Request):
     options = "".join(
         f'<option value="{key}">{escape(label)}</option>'
         for plugin in registry.loaded.values()
+        if plugin.create is not None
         for key, label in plugin.variants.items()
     )
     backtests = "".join(
-        f'<option value="{key}" data-package="{name}">{escape(label)}</option>'
+        f'<option value="{key}" data-package="{name}" data-version="{plugin.api_version}">{escape(label)}</option>'
         for name, plugin in registry.loaded.items()
-        if plugin.backtest
+        if plugin.supports_backtest
         for key, label in plugin.variants.items()
     )
     scripts = "".join(
@@ -307,9 +372,12 @@ async def index(request: Request):
         for name, plugin in registry.loaded.items()
         if plugin.view
     )
+    native = any(plugin.native_strategy for plugin in registry.loaded.values())
     scenarios = "".join(
-        f'<option value="{key}" data-start="{start}" data-end="{END}">{escape(label)}</option>'
-        for key, (label, start) in SCENARIOS.items()
+        f'<option value="{key}" data-start="{start}" data-end="{END}"'
+        f"{' data-native-only' if key not in SCENARIOS else ''}>{escape(label)}</option>"
+        for key, (label, start) in NATIVE_SCENARIOS.items()
+        if native or key in SCENARIOS
     )
     # Version 1 scripts can still attach details to the former model container
     if scripts:
@@ -325,9 +393,17 @@ async def index(request: Request):
 
 
 async def strategy_catalog(request: Request):
-    return JSONResponse(
-        request.app.state.strategies.catalog(), headers={"Cache-Control": "no-store"}
-    )
+    registry = request.app.state.strategies
+    rows = registry.catalog()
+    for row in rows:
+        if row["loaded"] and row["backtest"]:
+            plugin = registry.loaded[row["id"]]
+            replay = backtest_plugin(plugin)
+            if replay is not plugin:
+                row["backtest_parameters"] = {
+                    key: asdict(spec) for key, spec in replay.parameters.items()
+                }
+    return JSONResponse(rows, headers={"Cache-Control": "no-store"})
 
 
 def _strategy_busy(request: Request, name: str) -> bool:
@@ -341,6 +417,7 @@ def _strategy_busy(request: Request, name: str) -> bool:
         task = dashboard.shadow_tasks.get(key)
         if (
             worker["strategy"] == key
+            or key in worker.get("queued", ())
             or (session and not session.closed)
             or (task and not task.done())
         ):
@@ -571,6 +648,23 @@ def verify_origin(request: Request) -> bool:
     )
 
 
+async def instruments(request: Request) -> JSONResponse:
+    product = GateProduct(request.query_params.get("product", "futures"))
+    rows = await request.app.state.dashboard.gate.instruments(
+        product, underlying=request.query_params.get("underlying")
+    )
+    field = "symbol" if product.price_only else "name"
+    symbols = []
+    for row in rows:
+        symbol = row.get(field)
+        try:
+            product.validate(symbol)
+        except ValueError:
+            continue
+        symbols.append(symbol)
+    return JSONResponse({"symbols": sorted(set(symbols))})
+
+
 async def node_action(request: Request):
     if not verify_origin(request):
         return JSONResponse({"error": "Invalid request origin"}, 403)
@@ -587,7 +681,15 @@ async def node_action(request: Request):
     )
     action = request.path_params["action"]
     if action == "start":
-        await node.start()
+        if node is dashboard.test_node:
+            if request.query_params:
+                raise ValueError("The testnet worker has a fixed instrument selection")
+            await node.start()
+        else:
+            await node.start(
+                product=GateProduct(request.query_params.get("product", "futures")),
+                symbol=request.query_params.get("symbol") or None,
+            )
     elif action == "stop":
         await node.stop()
     else:
@@ -641,16 +743,7 @@ def strategy_options(request: Request) -> dict[str, str]:
     return options
 
 
-async def backtest(request: Request):
-    if not verify_origin(request):
-        return JSONResponse({"error": "Invalid request origin"}, 403)
-    dashboard = request.app.state.dashboard
-    strategy = selected_strategy(request)
-    registry = request.app.state.strategies
-    package, plugin = registry.for_run(strategy)
-    if not plugin.backtest:
-        raise ValueError("Choose an imported strategy with backtest support")
-    options = plugin.resolve_options(strategy_options(request))
+def backtest_period(request: Request, *, native: bool) -> str:
     params = request.query_params
     if (
         any(k in params for k in ("start", "end", "days", "symbol"))
@@ -658,8 +751,82 @@ async def backtest(request: Request):
     ):
         raise ValueError("Choose one historical scenario")
     period = params.get("scenario", "1y")
-    if period not in SCENARIOS:
+    if period not in (NATIVE_SCENARIOS if native else SCENARIOS):
         raise ValueError("Unknown backtest scenario")
+    return period
+
+
+def _unique_options(pairs: list[tuple[str, object]]) -> dict:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate strategy or parameter name")
+    return values
+
+
+async def backtest_all(request: Request):
+    if request.method == "POST" and not verify_origin(request):
+        return JSONResponse({"error": "Invalid request origin"}, 403)
+    worker = request.app.state.dashboard.research
+    if request.method != "POST":
+        # Saved comparisons remain readable after an import changes the library.
+        period = backtest_period(request, native=True)
+        return JSONResponse(
+            await worker.batches(period), headers={"Cache-Control": "no-store"}
+        )
+    if "strategy" in request.query_params:
+        raise ValueError("Select one strategy or run the full comparison")
+    shared = strategy_options(request)
+    body = await request.body()
+    settings = json.loads(body, object_pairs_hook=_unique_options) if body else {}
+    if not isinstance(settings, dict) or not all(
+        isinstance(options, dict) for options in settings.values()
+    ):
+        raise ValueError("Expected an object of parameter values for each strategy")
+    registry = request.app.state.strategies
+    native = all(
+        plugin.native_strategy
+        for name, plugin in registry.loaded.items()
+        if plugin.supports_backtest and name not in registry.errors
+    )
+    period = backtest_period(request, native=native)
+    plans = []
+    unused = set(shared)
+    for package, plugin in registry.loaded.items():
+        if not plugin.supports_backtest or package in registry.errors:
+            continue
+        replay = backtest_plugin(plugin)
+        root = None if "upload" in registry.config[package] else registry.root
+        common = {k: v for k, v in shared.items() if k in (replay.parameters or {})}
+        unused.difference_update(common)
+        for key, label in replay.variants.items():
+            overrides = settings.pop(key, {})
+            try:
+                options = replay.resolve_options({**common, **overrides})
+            except ValueError as exc:
+                raise ValueError(f"{label} · {exc}") from exc
+            spec = BacktestSpec(key, package, root, options)
+            plans.append((spec, label))
+    if settings:
+        raise ValueError("Unknown or inactive strategy in comparison settings")
+    if unused:
+        raise ValueError("No selected strategy supports " + ", ".join(sorted(unused)))
+    try:
+        return JSONResponse(worker.start_batch(period, plans), 202)
+    except BacktestBusy as exc:
+        return JSONResponse({"error": str(exc)}, 409)
+
+
+async def backtest(request: Request):
+    if not verify_origin(request):
+        return JSONResponse({"error": "Invalid request origin"}, 403)
+    dashboard = request.app.state.dashboard
+    strategy = selected_strategy(request)
+    registry = request.app.state.strategies
+    package, plugin = registry.for_run(strategy)
+    if not plugin.supports_backtest:
+        raise ValueError("Choose an imported strategy with backtest support")
+    options = backtest_plugin(plugin).resolve_options(strategy_options(request))
+    period = backtest_period(request, native=plugin.native_strategy is not None)
     try:
         return JSONResponse(
             await dashboard.research.run(
@@ -694,7 +861,9 @@ async def backtest_history(request: Request):
         )
     return JSONResponse(
         await asyncio.to_thread(
-            dashboard.shadow_store.backtests, request.query_params.get("strategy")
+            dashboard.shadow_store.backtests,
+            request.query_params.get("strategy"),
+            request.query_params.get("scenario"),
         )
     )
 
@@ -708,7 +877,11 @@ async def fees(request: Request):
         requested_symbol(request), dashboard.fee_credentials
     )
     return JSONResponse(
-        {"configured": True, "rates": rates, "observed_at": current_ms()}
+        {
+            "configured": True,
+            "rates": json.loads(dumps(rates)),
+            "observed_at": current_ms(),
+        }
     )
 
 
@@ -741,6 +914,75 @@ async def _run_shadow(session: PaperSession, store: ShadowStore) -> None:
         store.append(session.snapshot(), "failed", {"reason": type(e).__name__})
 
 
+def _new_session(
+    plugin: StrategyPlugin, strategy: str, store: ShadowStore, options: dict[str, str]
+) -> PaperSession:
+    if not options:
+        return plugin.create(strategy, store)
+    if plugin.create_configured is None:
+        raise ValueError("This strategy has no configurable options")
+    return plugin.create_configured(strategy, store, options.copy())
+
+
+def _start_shadow(
+    dashboard: Dashboard,
+    plugin: StrategyPlugin,
+    strategy: str,
+    options: dict[str, str],
+    saved: dict | None = None,
+    checkpoint: str | None = None,
+) -> PaperSession:
+    store = dashboard.shadow_store
+    with store.restoring() if saved else nullcontext():
+        run = _new_session(plugin, strategy, store, options)
+    try:
+        if saved is not None:
+            with store.restoring():
+                restore_account(run, plugin, store, saved, checkpoint)
+        store.record_settings(
+            run.snapshot(),
+            options,
+            checkpoint_for(run, plugin, options),
+            resumed=saved is not None,
+        )
+    except Exception:
+        # A failed resume must never overwrite the prior account with a flat book.
+        with store.restoring() if saved else nullcontext():
+            run.stop()
+        raise
+    dashboard.shadows[strategy] = run
+    dashboard.shadow_tasks[strategy] = asyncio.create_task(_run_shadow(run, store))
+    return run
+
+
+def _resume_shadow(
+    dashboard: Dashboard,
+    plugin: StrategyPlugin,
+    strategy: str,
+    run_id: str,
+    *,
+    automatic: bool = False,
+) -> PaperSession:
+    saved, checkpoint = dashboard.shadow_store.recovery(strategy, run_id)
+    if automatic:
+        if (
+            saved["state"] in STOPPING
+            or checkpoint is None
+            or strategy in dashboard.shadows
+        ):
+            raise ValueError("Shadow account is unavailable for automatic recovery")
+    elif saved["state"] != "interrupted":
+        raise ValueError("Only interrupted Shadow runs can be resumed")
+    if (
+        "options" not in saved
+        or plugin.resolve_options(saved["options"]) != saved["options"]
+    ):
+        raise ValueError("The original Shadow settings are unavailable")
+    return _start_shadow(
+        dashboard, plugin, strategy, saved["options"], saved, checkpoint
+    )
+
+
 async def shadow_control(request: Request):
     if not verify_origin(request):
         return JSONResponse({"error": "Invalid request origin"}, 403)
@@ -749,41 +991,41 @@ async def shadow_control(request: Request):
     strategy = selected_strategy(request)
     registry = request.app.state.strategies
     existing = dashboard.shadows.get(strategy)
-    store = dashboard.shadow_store
-    if action == "start":
-        _, plugin = registry.for_run(strategy)
-        options = plugin.resolve_options(strategy_options(request))
-        if options and plugin.create_configured is None:
-            raise ValueError("This strategy has no configurable options")
-        if options and existing and existing.state not in STOPPING:
-            return JSONResponse(
-                {"error": "Stop the current run before changing settings"}, 409
-            )
-        if not existing or existing.state in STOPPING:
-            prior = dashboard.shadow_tasks.get(strategy)
-            if prior and not prior.done():
-                return JSONResponse({"error": "The previous run is still closing"}, 409)
-            if options and plugin.create_configured:
-                existing = plugin.create_configured(strategy, store, options.copy())
-            else:
-                existing = plugin.create(strategy, store)
-            try:
-                store.record_settings(existing.snapshot(), options)
-            except Exception:
-                existing.stop()
-                raise
-            dashboard.shadows[strategy] = existing
-            dashboard.shadow_tasks[strategy] = asyncio.create_task(
-                _run_shadow(existing, store)
-            )
+    active = existing and existing.state not in STOPPING
+    if action in {"start", "resume"}:
+        plugin = registry.paper(strategy)
+        prior = dashboard.shadow_tasks.get(strategy)
+        if not active and prior and not prior.done():
+            return JSONResponse({"error": "The previous run is still closing"}, 409)
+        if action == "resume":
+            if active:
+                return JSONResponse({"error": "A Shadow run is already active"}, 409)
+            ids = request.query_params.getlist("run_id")
+            if len(ids) != 1 or not ids[0] or strategy_options(request):
+                raise ValueError(
+                    "Select one interrupted run and keep its recorded settings"
+                )
+            existing = _resume_shadow(dashboard, plugin, strategy, ids[0])
+        else:
+            options = plugin.resolve_options(strategy_options(request))
+            if active and options:
+                return JSONResponse(
+                    {"error": "Stop the current run before changing settings"}, 409
+                )
+            if not active:
+                existing = _start_shadow(dashboard, plugin, strategy, options)
     elif action == "stop":
         if not registry.owner(strategy):
             raise ValueError("Choose an imported shadow strategy")
-        if existing and existing.state not in STOPPING:
+        if active:
             existing.stop()
     else:
         return JSONResponse({"error": "Unknown shadow action"}, 404)
-    snapshot = store.configured_snapshot(existing.snapshot()) if existing else None
+    snapshot = (
+        dashboard.shadow_store.configured_snapshot(existing.snapshot())
+        if existing
+        else None
+    )
     return JSONResponse(json.loads(dumps(snapshot)))
 
 
@@ -818,14 +1060,13 @@ async def test_account(request: Request):
         }
         for row in state["orders"]
     ]
-    return JSONResponse(
-        {
-            "configured": True,
-            "account": account,
-            "positions": positions,
-            "orders": orders,
-        }
-    )
+    state = {
+        "configured": True,
+        "account": account,
+        "positions": positions,
+        "orders": orders,
+    }
+    return JSONResponse(json.loads(dumps(state)))
 
 
 async def test_history(request: Request):
@@ -861,9 +1102,11 @@ def create_app(
             Route("/api/snapshot", snapshot),
             Route("/api/events", events),
             Route("/api/backtest", backtest, methods=["POST"]),
+            Route("/api/backtest/all", backtest_all, methods=["GET", "POST"]),
             Route("/api/backtest/stop", stop_backtest, methods=["POST"]),
             Route("/api/backtest", backtest_history),
             Route("/api/backtest/{run_id}", backtest_history),
+            Route("/api/instruments", instruments),
             Route("/api/node/{action}", node_action, methods=["POST"]),
             Route("/api/test-node/smoke", run_testnet_smoke, methods=["POST"]),
             Route("/api/test-node/{action}", node_action, methods=["POST"]),

@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 import httpx
 import websockets
 
+from .products import GateProduct, GateTerms, positive
+
 PUBLIC_REST = "https://api.gateio.ws"
 TEST_REST = "https://api-testnet.gateapi.io"
 PUBLIC_WS = "wss://fx-ws.gateio.ws/v4/ws"
@@ -65,7 +67,8 @@ def price_text(value: object, *, positive: bool = False) -> str | None:
 
 def settle_for(symbol: str, *, public_history: bool = False) -> str:
     # Imported strategies can research other USDT contracts without expanding trading access
-    if public_history and re.fullmatch(r"[A-Z0-9]{1,64}_USDT", symbol):
+    if public_history and symbol.endswith("_USDT"):
+        GateProduct.FUTURES.validate(symbol)
         return "usdt"
     if symbol not in SYMBOLS:
         raise ValueError("Unknown Gate contract")
@@ -90,6 +93,35 @@ class Credentials:
             self.secret.encode(), message.encode(), hashlib.sha512
         ).hexdigest()
         return {"KEY": self.key, "Timestamp": timestamp, "SIGN": signature}
+
+
+def _data(result: object) -> dict:
+    if (
+        not isinstance(result, dict)
+        or result.get("label")
+        or not isinstance(result.get("data"), dict)
+    ):
+        raise GateError("Invalid Gate response envelope")
+    return result["data"]
+
+
+def _rows(rows: object) -> list[dict]:
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise GateError("Invalid Gate list response")
+    return rows
+
+
+def _price_pair(bid: object, ask: object, result: dict) -> dict | None:
+    bid, ask = number(bid), number(ask)
+    if bid is None or ask is None or not 0 < bid < ask:
+        return None
+    return {
+        "bid": format(bid, "f"),
+        "ask": format(ask, "f"),
+        "bid_size": None,
+        "ask_size": None,
+        "timestamp": timestamp_ms(result.get("timestamp")),
+    }
 
 
 class GateRest:
@@ -127,18 +159,14 @@ class GateRest:
         url = origin + path + (f"?{query_string}" if query_string else "")
         try:
             response = await self.client.request(
-                method, url, headers=headers, content=body
+                method, url, headers=headers, content=body, follow_redirects=False
             )
         except httpx.TransportError as exc:
             raise GateError(
                 "Gate transport unavailable", uncertain=method != "GET"
             ) from exc
         try:
-            # Preserve unquoted market prices and rates before writing historical inputs
-            if not self.testnet and credentials is None:
-                result = response.json(parse_float=Decimal)
-            else:
-                result = response.json()
+            result = response.json(parse_float=Decimal)
         except ValueError as exc:
             raise GateError(
                 f"Invalid Gate response (HTTP {response.status_code})",
@@ -161,33 +189,148 @@ class GateRest:
             decimal_sizes=True,
         )
 
-    async def tickers(self, settle: str) -> list[dict]:
-        if settle not in UNIVERSE or (self.testnet and settle != "usdt"):
-            raise ValueError("Invalid settlement currency")
-        return await self._request(
-            "GET", f"/futures/{settle}/tickers", decimal_sizes=True
-        )
-
-    async def candles(self, symbol: str, interval: str, limit: int = 120) -> list[dict]:
-        if interval not in INTERVALS or not 1 <= limit <= 500:
-            raise ValueError("Invalid candle interval or limit")
-        rows = await self._request(
-            "GET",
-            f"/futures/{settle_for(symbol)}/candlesticks",
-            query={"contract": symbol, "interval": interval, "limit": limit},
-            decimal_sizes=True,
-        )
-        result = []
-        for row in rows:
-            start = int(row["t"])
-            if (start + INTERVALS[interval]) * 1000 > current_ms():
-                continue
-            fields = {key: price_text(row.get(key), positive=True) for key in "ohlc"}
-            if all(fields.values()):
-                result.append(
-                    {"t": start, **fields, "volume": price_text(row.get("v"))}
+    async def instruments(
+        self,
+        product: GateProduct,
+        *,
+        underlying: str | None = None,
+        symbol: str | None = None,
+    ) -> list[dict]:
+        """List market definitions, optionally selecting a specific instrument."""
+        product = GateProduct(product)
+        if symbol is not None:
+            product.validate(symbol)
+        if product == GateProduct.FUTURES:
+            if symbol is not None:
+                return _rows([await self.contract(symbol)])
+            contracts = _rows(
+                await self._request(
+                    "GET", "/futures/usdt/contracts", decimal_sizes=True
                 )
-        return sorted(result, key=lambda row: row["t"])
+            )
+            if self.testnet:
+                return [row for row in contracts if row.get("name") in UNIVERSE["usdt"]]
+            usd1 = _rows(
+                await self._request(
+                    "GET", "/futures/usd1/contracts", decimal_sizes=True
+                )
+            )
+            return contracts + [
+                row for row in usd1 if row.get("name") in UNIVERSE["usd1"]
+            ]
+
+        path = product.path
+        if product in (GateProduct.OPTIONS, GateProduct.DELIVERY):
+            if symbol is not None:
+                rows = [await self._request("GET", f"{path}/contracts/{symbol}")]
+            else:
+                query = {}
+                if product == GateProduct.OPTIONS:
+                    if not underlying or not re.fullmatch(
+                        r"[A-Z0-9]{1,64}_USDT", underlying
+                    ):
+                        raise ValueError(
+                            "Enter a Gate options underlying such as BTC_USDT"
+                        )
+                    query["underlying"] = underlying
+                rows = await self._request("GET", f"{path}/contracts", query=query)
+            return _rows(rows)
+
+        query = {}
+        if product == GateProduct.STOCK_OPTIONS:
+            if symbol is not None:
+                underlying = product.underlying(symbol)
+            if not underlying:
+                raise ValueError("Enter an underlying stock symbol such as AAPL")
+            GateProduct.TRADFI_SPOT.validate(underlying)
+            path += "/contracts"
+            query = {"underlying": underlying, "page_size": 1000}
+        elif product == GateProduct.TRADFI_SPOT:
+            path += "/symbols/detail" if symbol is not None else "/symbols"
+            query = {"symbols": symbol} if symbol is not None else {"page_size": 500}
+        else:
+            path += "/symbols"
+
+        rows = []
+        for page in range(1, 51):
+            if "page_size" in query:
+                query["page"] = page
+            data = _data(await self._request("GET", path, query=query))
+            rows.extend(_rows(data.get("list")))
+            pages = data.get("total_page", 1)
+            if type(pages) is not int or pages < 0:
+                raise GateError("Invalid Gate instrument page count")
+            if page >= pages:
+                return rows
+            if product == GateProduct.TRADFI_SPOT:
+                await asyncio.sleep(0.2)
+        raise GateError("Gate instrument list exceeds the lookup budget")
+
+    async def instrument(self, product: GateProduct, symbol: str) -> dict:
+        product = GateProduct(product)
+        rows = await self.instruments(product, symbol=symbol)
+        field = "symbol" if product.price_only else "name"
+        matches = [row for row in rows if row.get(field) == symbol]
+        if len(matches) != 1:
+            raise GateError(f"Expected a single Gate {product} instrument for {symbol}")
+        return matches[0]
+
+    async def best_quote(self, product: GateProduct, symbol: str) -> dict | None:
+        """Return a two-sided snapshot, leaving unreported quantities unset."""
+        product = GateProduct(product)
+        product.validate(symbol)
+        path = product.path
+        if product == GateProduct.TRADFI:
+            result = await self._request("GET", f"{path}/symbols/{symbol}/tickers")
+            ticker = _data(result)
+            if ticker.get("status") != "open":
+                return None
+            return _price_pair(ticker.get("bid_price"), ticker.get("ask_price"), result)
+        if product.price_only:
+            result = await self._request("GET", f"{path}/market/{symbol}/orderbook")
+            book = _data(result)
+            if book.get("symbol") != symbol:
+                raise GateError("Gate order book symbol mismatch")
+        else:
+            if product == GateProduct.FUTURES:
+                path = f"/futures/{settle_for(symbol, public_history=not self.testnet)}"
+            book = await self._request(
+                "GET",
+                f"{path}/order_book",
+                query={"contract": symbol, "limit": 1},
+                decimal_sizes=product == GateProduct.FUTURES,
+            )
+            if not isinstance(book, dict):
+                raise GateError("Invalid Gate order book")
+
+        bids, asks = _rows(book.get("bids")), _rows(book.get("asks"))
+        if not bids or not asks:
+            return None
+        bid, ask = bids[0], asks[0]
+        if product.price_only:
+            field = "price" if product == GateProduct.STOCK_OPTIONS else "p"
+            return _price_pair(bid.get(field), ask.get(field), result)
+        quote = quote_update(bid.get("p"), ask.get("p"), bid.get("s"), ask.get("s"))
+        if not quote["bid"]:
+            return None
+        return {
+            **quote,
+            "timestamp": timestamp_ms(book.get("update") or book.get("current")),
+        }
+
+    async def recent_trades(self, product: GateProduct, symbol: str) -> list[dict]:
+        product = GateProduct(product)
+        product.validate(symbol)
+        if product not in (GateProduct.DELIVERY, GateProduct.OPTIONS):
+            raise ValueError(
+                "REST trade sampling requires a dated future or crypto option"
+            )
+        rows = await self._request(
+            "GET", f"{product.path}/trades", query={"contract": symbol, "limit": 100}
+        )
+        if any(row.get("contract") != symbol for row in _rows(rows)):
+            raise GateError("Gate trade symbol mismatch")
+        return rows
 
     async def historical_candles(
         self,
@@ -249,24 +392,6 @@ class GateRest:
             },
         )
 
-    async def conversion(self) -> dict | None:
-        if self.testnet:
-            raise ValueError("The spot conversion feed uses the public production API")
-        rows = await self._request(
-            "GET", "/spot/tickers", query={"currency_pair": FX_SYMBOL}
-        )
-        if not rows:
-            return None
-        row = rows[0]
-        return {
-            key: price_text(row.get(source), positive=True)
-            for key, source in {
-                "bid": "highest_bid",
-                "ask": "lowest_ask",
-                "last": "last",
-            }.items()
-        }
-
     async def fees(self, symbol: str, credentials: Credentials) -> dict:
         rows = await self._request(
             "GET",
@@ -280,9 +405,29 @@ class GateRest:
 class GateTestnet(GateRest):
     """Private testnet operations with no configurable execution origin or automatic retry."""
 
-    def __init__(self, client: httpx.AsyncClient, credentials: Credentials) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        credentials: Credentials,
+        *,
+        product: GateProduct = GateProduct.FUTURES,
+        symbols: tuple[str, ...] | None = None,
+    ) -> None:
         super().__init__(client, testnet=True)
         self.credentials = credentials
+        self.product = GateProduct(product)
+        if self.product.price_only:
+            raise ValueError("Gate derivative execution requires a crypto product")
+        if self.product == GateProduct.FUTURES:
+            if symbols is None:
+                symbols = UNIVERSE["usdt"]
+            if not set(symbols) <= set(UNIVERSE["usdt"]):
+                raise ValueError("Test execution supports allowlisted USDT perpetuals")
+        if not symbols:
+            raise ValueError("Specify the Gate testnet contracts to trade")
+        for symbol in symbols:
+            self.product.validate(symbol)
+        self.symbols = frozenset(symbols)
 
     async def account_state(self) -> dict:
         account, positions, orders = await asyncio.gather(
@@ -296,6 +441,8 @@ class GateTestnet(GateRest):
         return await self._private("GET", "/accounts")
 
     async def positions(self) -> list[dict]:
+        if self.product != GateProduct.FUTURES:
+            return _rows(await self._private("GET", "/positions"))
         return await self._pages("/positions")
 
     async def orders(self, status: str, symbol: str | None = None) -> list[dict]:
@@ -310,6 +457,17 @@ class GateTestnet(GateRest):
     async def fill_history(self, symbol: str | None = None) -> list[dict]:
         if symbol:
             self._test_symbol(symbol)
+        if self.product == GateProduct.OPTIONS:
+            results = []
+            underlyings = {self.product.underlying(item) for item in self.symbols}
+            if symbol:
+                underlyings = {self.product.underlying(symbol)}
+            for underlying in sorted(underlyings):
+                query = {"underlying": underlying}
+                if symbol:
+                    query["contract"] = symbol
+                results.extend(await self._pages("/my_trades", query))
+            return results
         return await self._pages("/my_trades", {"contract": symbol} if symbol else None)
 
     async def _pages(self, path: str, query: dict | None = None) -> list[dict]:
@@ -329,12 +487,30 @@ class GateTestnet(GateRest):
         raise GateError(f"Gate result for {path} exceeds the reconciliation budget")
 
     async def get_order(self, order_id: str) -> dict:
+        if self.product != GateProduct.FUTURES and order_id.startswith("t-"):
+            # Only the futures endpoint supports lookup by a custom reference
+            matches = [
+                row
+                for status in ("open", "finished")
+                for row in await self.orders(status)
+                if row.get("text") == order_id
+            ]
+            if len(matches) != 1:
+                raise GateError("Cannot uniquely resolve the Gate order reference")
+            return matches[0]
         return await self._private(
             "GET", f"/orders/{self._order_id(order_id)}", decimal_sizes=True
         )
 
     async def fills(self, symbol: str, order_id: str) -> list[dict]:
         self._test_symbol(symbol)
+        if self.product == GateProduct.OPTIONS:
+            order_id = self._order_id(order_id)
+            return [
+                row
+                for row in await self.fill_history(symbol)
+                if str(row["order_id"]) == order_id
+            ]
         return await self._pages(
             "/my_trades", {"contract": symbol, "order": self._order_id(order_id)}
         )
@@ -360,37 +536,44 @@ class GateTestnet(GateRest):
             or min(price, max_notional) <= 0
         ):
             raise ValueError("Invalid size, price, notional cap, or time in force")
-        spec = await self.contract(symbol)
-        multiplier = number(spec.get("quanto_multiplier"))
-        tick = number(spec.get("order_price_round"))
-        minimum = number(spec.get("order_size_min"))
-        maximum = number(spec.get("order_size_max"))
-        if spec.get("status") != "trading" or None in (
-            multiplier,
-            tick,
-            minimum,
-            maximum,
-        ):
-            raise GateError("Tradeable testnet contract constraints unavailable")
-        if (
-            multiplier <= 0
-            or tick <= 0
-            or minimum <= 0
-            or not minimum <= abs(size) <= maximum
-            or price % tick
-            or (spec.get("enable_decimal") is not True and size % 1)
-            or abs(size) * multiplier * price > max_notional
-        ):
-            raise ValueError(
-                "Order exceeds testnet contract constraints or its notional cap"
+        if self.product == GateProduct.FUTURES:
+            spec = await self.contract(symbol)
+            if spec.get("status") != "trading" or spec.get("name", symbol) != symbol:
+                raise GateError("Tradeable testnet contract constraints unavailable")
+        else:
+            spec = await self.instrument(self.product, symbol)
+            expiry = (
+                "expire_time"
+                if self.product == GateProduct.DELIVERY
+                else "expiration_time"
             )
+            if (
+                spec.get("in_delisting")
+                or timestamp_ms(spec.get(expiry)) <= current_ms()
+                or spec.get("underlying") != self.product.underlying(symbol)
+                or (
+                    self.product == GateProduct.OPTIONS
+                    and spec.get("is_active") is not True
+                )
+            ):
+                raise GateError("Inactive or mismatched Gate testnet contract")
+
+        terms = GateTerms.from_spec(self.product, spec)
+        cap_price = price
+        if self.product == GateProduct.OPTIONS:
+            if size < 0 and not reduce_only:
+                raise ValueError("Gate testnet option sales must be reduce-only")
+            cap_price = max(price, positive(spec, "underlying_price"))
+        terms.check_order(size, price, max_notional, cap_price=cap_price)
         return await self._private(
             "POST",
             "/orders",
             decimal_sizes=True,
             payload={
                 "contract": symbol,
-                "size": format(size, "f"),
+                "size": format(size, "f")
+                if self.product == GateProduct.FUTURES
+                else int(size),
                 "price": format(price, "f"),
                 "text": reference,
                 "tif": tif,
@@ -406,36 +589,48 @@ class GateTestnet(GateRest):
     async def _private(self, method: str, path: str, **kwargs):
         if not self.testnet:
             raise GateError("Test execution requires the Gate testnet")
-        return await self._request(
-            method, f"/futures/usdt{path}", credentials=self.credentials, **kwargs
+        if self.product != GateProduct.FUTURES:
+            kwargs.pop("decimal_sizes", None)
+        result = await self._request(
+            method, f"{self.product.path}{path}", credentials=self.credentials, **kwargs
         )
+        if path.startswith("/orders/"):
+            expected = path.removeprefix("/orders/")
+            field = "text" if expected.startswith("t-") else "id"
+            if not isinstance(result, dict) or str(result.get(field)) != expected:
+                raise GateError(
+                    "Gate order identity mismatch", uncertain=method != "GET"
+                )
+        if method == "POST" and (
+            not isinstance(result, dict) or result.get("id") is None
+        ):
+            raise GateError("Unconfirmed Gate order submission", uncertain=True)
+        if path != "/accounts":
+            rows = result if isinstance(result, list) else [result]
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise GateError(
+                        "Malformed Gate testnet response", uncertain=method != "GET"
+                    )
+                if path == "/positions" and number(row.get("size")) == 0:
+                    continue
+                if "contract" in row and row["contract"] not in self.symbols:
+                    raise GateError(
+                        "Unexpected Gate testnet contract", uncertain=method != "GET"
+                    )
+        return result
 
-    @staticmethod
-    def _order_id(order_id: str) -> str:
-        if not re.fullmatch(r"[0-9]{1,32}|t-[A-Za-z0-9_.-]{1,28}", order_id):
+    def _order_id(self, order_id: str) -> str:
+        pattern = r"[0-9]{1,32}"
+        if self.product == GateProduct.FUTURES:
+            pattern += r"|t-[A-Za-z0-9_.-]{1,28}"
+        if not re.fullmatch(pattern, order_id):
             raise ValueError("Invalid Gate order ID")
         return order_id
 
-    @staticmethod
-    def _test_symbol(symbol: str) -> None:
-        if symbol not in UNIVERSE["usdt"]:
-            raise ValueError("Test execution supports allowlisted USDT contracts")
-
-
-def ticker_update(row: dict) -> dict:
-    result = {}
-    for key, field in {
-        "last": "last",
-        "mark": "mark_price",
-        "index": "index_price",
-        "change": "change_percentage",
-        "funding": "funding_rate",
-        "volume": "volume_24h_quote",
-    }.items():
-        value = price_text(row.get(field), positive=key in {"last", "mark", "index"})
-        if value is not None:
-            result[key] = value
-    return result
+    def _test_symbol(self, symbol: str) -> None:
+        if symbol not in self.symbols:
+            raise ValueError("Gate testnet contract outside the selected market")
 
 
 def quote_update(bid: object, ask: object, bid_size: object, ask_size: object) -> dict:
@@ -457,7 +652,9 @@ async def market_messages(
     testnet: bool = False,
     channels: Sequence[str] = CHANNELS,
 ) -> AsyncIterator[tuple[str, dict, int]]:
-    if not symbols or any(settle_for(symbol) != settle for symbol in symbols):
+    if not symbols or any(
+        settle_for(symbol, public_history=not testnet) != settle for symbol in symbols
+    ):
         raise ValueError("Symbols do not match settlement currency")
     origin = TEST_WS if testnet else PUBLIC_WS
     delay = 1

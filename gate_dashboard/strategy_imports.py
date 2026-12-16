@@ -1,5 +1,6 @@
 """Load operator-approved scripts and trusted local packages for paper execution."""
 
+import hashlib
 import importlib
 import importlib.abc
 import importlib.util
@@ -10,7 +11,7 @@ import secrets
 import sys
 import tomllib
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from typing import Protocol
 
 from .history import MarketHistory
 from .shadow import STOPPING, ShadowStore
+from .shadow_recovery import check_recovery
 from .strategy_uploads import UploadStore
 
 API_VERSION = 1
@@ -126,7 +128,7 @@ class StrategyPlugin:
     api_version: int
     name: str
     variants: dict[str, str]
-    create: Callable[[str, ShadowStore], PaperSession]
+    create: Callable[[str, ShadowStore], PaperSession] | None
     validate: Callable[[], None]
     view: Path | None = None
     reports: dict[str, Path] = field(default_factory=dict)
@@ -136,6 +138,38 @@ class StrategyPlugin:
     ) = None
     backtest: Callable[[BacktestRequest], dict] | None = None
     parameters: dict[str, StrategyParameter] | None = None
+
+    # Version 2 selects a compiled strategy. A plugin never supplies its fills.
+    native_strategy: str | None = None
+    source_id: str = field(default="", repr=False, compare=False)
+
+    @classmethod
+    def native(
+        cls, name: str, strategy: str, variants: dict[str, str]
+    ) -> "StrategyPlugin":
+        """Register engine-owned execution without any plugin fill or account hooks."""
+        return cls(
+            api_version=2,
+            name=name,
+            variants=variants,
+            create=None,
+            validate=lambda: None,
+            native_strategy=strategy,
+            parameters={
+                "slippage_bp": StrategyParameter(
+                    label="Synthetic half-spread (bp)",
+                    kind="decimal",
+                    default="2",
+                    minimum="0",
+                    maximum="50",
+                    step="0.1",
+                )
+            },
+        )
+
+    @property
+    def supports_backtest(self) -> bool:
+        return self.native_strategy is not None or self.backtest is not None
 
     def resolve_options(self, options: dict[str, str]) -> dict[str, str]:
         """Apply declared defaults and enforce the same constraints in both workers."""
@@ -224,7 +258,8 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
     if (
         not isinstance(plugin, StrategyPlugin)
         or type(plugin.api_version) is not int
-        or plugin.api_version != API_VERSION
+        or (plugin.api_version, plugin.native_strategy)
+        not in ((API_VERSION, None), (2, "rsi_pullback"), (2, "portfolio"))
     ):
         raise ValueError("Unsupported strategy interface version")
     if (
@@ -251,6 +286,31 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
         ):
             raise ValueError("Invalid or missing strategy report")
     defaults = plugin.resolve_options({})
+    if inspect.iscoroutinefunction(plugin.validate) or plugin.validate() is not None:
+        raise ValueError("Offline validation must succeed synchronously")
+    if plugin.native_strategy is not None:
+        from .native import embedded
+        from .portfolio import UNIVERSES
+
+        allowed = (
+            {"rsi_pullback"}
+            if plugin.native_strategy == "rsi_pullback"
+            else set(UNIVERSES)
+        )
+        if not plugin.variants.keys() <= allowed:
+            raise ValueError("Unknown native strategy variant")
+        if not embedded():
+            raise ValueError("This strategy requires the Rust desk")
+        if any(
+            f is not None
+            for f in (plugin.create, plugin.backtest, plugin.create_configured)
+        ):
+            raise ValueError("Native strategies cannot supply an execution function")
+        if set(defaults) != {"slippage_bp"}:
+            raise ValueError("Expected the slippage_bp parameter")
+        return
+    if plugin.create is None:
+        raise ValueError("Version 1 requires a paper session factory")
     if defaults and plugin.create_configured is None:
         raise ValueError("Declared parameters require a configured session factory")
     if inspect.iscoroutinefunction(plugin.create):
@@ -267,8 +327,6 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
         if inspect.iscoroutinefunction(plugin.metrics):
             raise ValueError("Expected synchronous portfolio statistics")
         inspect.signature(plugin.metrics).bind(None, "shadow", "id", None)
-    if inspect.iscoroutinefunction(plugin.validate) or plugin.validate() is not None:
-        raise ValueError("Offline validation must succeed synchronously")
     _check_sessions(plugin.variants, plugin.create)
     configured = plugin.create_configured
     if configured is not None:
@@ -298,6 +356,7 @@ def _check_sessions(
                     raise ValueError("Expected a new, ready session")
                 seen.add(run.id)
                 _check_snapshot(run, key)
+                check_recovery(run)
                 if not store.events(run.id):
                     raise ValueError("Missing initial session journal entry")
                 identity = run.id, run.started
@@ -460,22 +519,26 @@ class StrategyRegistry:
         """Load a trusted factory and run the same offline checks for both sources."""
         if self.uploads and "upload" in self.config.get(name, {}):
             return self.validate_upload(name, self.uploads.source(name))
-        return self._check(name, self._module(name).build_strategy())
+        module = self._module(name)
+        source = Path(module.__file__).read_bytes()
+        return self._check(name, module.build_strategy(), source)
 
     def validate_upload(self, name: str, source: str) -> StrategyPlugin:
         """Check a candidate before registering or saving it."""
         try:
-            return self._check(name, _uploaded_plugin(name, source))
+            return self._check(name, _uploaded_plugin(name, source), source.encode())
         except SystemExit as exc:
             raise ValueError("The script tried to exit during validation") from exc
 
-    def _check(self, name: str, plugin: StrategyPlugin) -> StrategyPlugin:
+    def _check(
+        self, name: str, plugin: StrategyPlugin, source: bytes
+    ) -> StrategyPlugin:
         reserved = set()
         for other, current in self.loaded.items():
             if other != name:
                 reserved.update(current.variants)
         check_plugin(plugin, reserved)
-        return plugin
+        return replace(plugin, source_id=f"{name}/{hashlib.sha256(source).hexdigest()}")
 
     def activate(self, name: str) -> None:
         """Keep existing registrations intact on every validation failure."""
@@ -505,6 +568,15 @@ class StrategyRegistry:
                 return name, plugin
         raise ValueError("Choose an imported strategy")
 
+    def paper(self, variant: str) -> StrategyPlugin:
+        """Resolve an active strategy that can safely run a paper session."""
+        _, plugin = self.for_run(variant)
+        if plugin.create is None:
+            raise ValueError(
+                "Shadow is unavailable until funding settlement is supported"
+            )
+        return plugin
+
     def catalog(self) -> list[dict]:
         rows = []
         for k, settings in self.config.items():
@@ -524,7 +596,9 @@ class StrategyRegistry:
                     "name": plugin.name if plugin else k,
                     "loaded": k in self.loaded,
                     "validated": plugin is not None and k not in self.errors,
-                    "backtest": plugin is not None and plugin.backtest is not None,
+                    "backtest": plugin is not None and plugin.supports_backtest,
+                    "shadow": plugin is not None and plugin.create is not None,
+                    "api_version": plugin.api_version if plugin else None,
                     "error": self.errors.get(k),
                     "variants": plugin.variants if plugin else {},
                     "parameters": {

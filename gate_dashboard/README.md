@@ -12,21 +12,69 @@ For NAS deployment, see the [Synology setup guide](SYNOLOGY.md).
 
 ## Run locally
 
-Run from the repository root. Skip the first command if `python/.venv` already exists.
+Run from the repository root with the repository's Rust toolchain, a C/C++ compiler and a
+shared CPython 3.14 library with development headers. Skip the first command if
+`python/.venv` already exists. The [downstream workspace](native/Cargo.toml) builds the
+engine and Python bindings from this checkout in high-precision mode.
 
 ```bash
 uv venv --python 3.14 python/.venv
 uv pip install --python python/.venv/bin/python -r gate_dashboard/dependencies.txt
-python/.venv/bin/python -m gate_dashboard
+export PYO3_PYTHON="$PWD/python/.venv/bin/python"
+cargo build --locked --release --manifest-path gate_dashboard/native/Cargo.toml
+python/.venv/bin/python -m gate_dashboard --strategy-root gate_dashboard
 ```
 
-On Windows, use `python/.venv/Scripts/python.exe`. Open [the local dashboard](http://127.0.0.1:8765).
+The example opts into the [bundled studies](#native-research). Omit `--strategy-root`
+for an uploads-only library or select your trusted strategy directory. The launcher uses
+the release executable first, then the debug executable. Rebuild the selected profile
+after Rust changes. The Python entry point runs the service and workers inside that executable.
+
+On Windows, use `python/.venv/Scripts/python.exe` and set `PYO3_PYTHON` to its absolute path.
+Open [the local dashboard](http://127.0.0.1:8765).
 The server binds to loopback. Use `--port` to choose another port. `GATE_DASHBOARD_STATE` selects
 the directory for the local SQLite journals and defaults to `~/.gate-dashboard`. Use the same
 directory whenever operating the same dedicated test account to preserve order identity.
 
 Closing the browser leaves the server running. To stop it, close the dashboard tabs,
 press **Ctrl+C** once in the server terminal and wait for `Application shutdown complete.`
+
+## Native research
+
+If you already use a strategy repository such as `../TestStrategy`, keep your current
+`--strategy-root`. In **Strategies → Import strategy**, upload [gate_rsi.py](strategies/gate_rsi.py)
+and [gate_portfolio.py](strategies/gate_portfolio.py) individually. Skip this step when
+using `--strategy-root gate_dashboard`, which loads both files automatically.
+
+In **Backtest**, select **14 days** and **All strategies** to compare the three bundled
+studies. If version 1 backtests are also active, select an individual native strategy to
+use **14 days**. The window runs from 2026-11-30 to 2026-12-14 UTC, exclusive of the end.
+The studies first load three days of warm-up. The worker uses the local archive and SQLite
+history, requesting missing data from Gate's unsigned public API. Missing or untraded
+candles block the run. Older gaps can exceed the venue's retention window.
+
+- [BTC RSI pullback](strategies/gate_rsi.py) updates the Nautilus Wilder RSI on completed
+  five-minute and hourly bars. A pending entry checks the next opening quote. Synthetic
+  quotes follow open, low, high and close in that order. Stops and targets trade at available
+  quotes. This assumed path can change the outcome when both levels fall inside one candle.
+- [BTC–ETH pairs and momentum](strategies/gate_portfolio.py) use the shared fifteen-minute
+  signals and submit signed targets to a Rust Nautilus strategy. It checks the sizes of all
+  legs before submission and confirms actual exposure after execution. A zero minimum on
+  archived decimal-enabled contracts selects a conservative one-contract minimum and step.
+
+Both paths use the Rust `BacktestEngine`, simulated exchange, risk engine and portfolio.
+The synthetic book offers the instrument's maximum order size on each side. Each quote
+rounds the configured half-spread outward to a full tick. The default is 2 basis points
+per side. The independent stress run uses 15 basis points per side. Both pay the instrument's
+taker fee and settle funding against boundary marks. The chart uses hourly portfolio equity
+and the final account balance. Historical execution uses synthetic liquidity and has no
+live trading capability.
+
+Version 2 registers a bundled implementation through `StrategyPlugin.native`. The registration
+provides labels and options. The engine supplies positions and fills. Native reports include
+the build and strategy digests, catalog ID, exact trading costs and fill assumptions. Saved
+version 1 results remain readable. Perpetual Shadow is disabled for the new registrations
+pending sandbox funding support. See the [migration status](RUST_MIGRATION.md).
 
 ## Upload a strategy
 
@@ -122,6 +170,14 @@ session lifecycle in `example()` and `ExampleSession`.
   symbols, positions, fee rates, equity, net P&L, commission, funding and fill and settlement
   counts. Use exact values for money. See the [working test session](tests/test_strategy_imports.py)
   for the field names and lifecycle checks. Each validation uses a temporary SQLite journal.
+- For [restart recovery](#resume-a-shadow-test), implement synchronous `checkpoint()`
+  and `restore(state)` on the session. Return a JSON dictionary with the full account,
+  pending decisions, drawdown state and the next unprocessed input. Encode exact amounts
+  as strings. The dashboard sets the original ID, start time and state before calling
+  `restore` on a newly configured session. Rebuild the account before starting any feed.
+  Journal each change with `store.append` so the event and checkpoint commit together.
+  Release feed resources when `run()` is cancelled. See the
+  [recovery test](tests/test_shadow_recovery.py) for an example.
 - Optional `view`, `reports` and `metrics` expose a JavaScript view, named JSON or CSV files,
   and per-run statistics. The browser can request only configured package names and declared
   assets.
@@ -176,7 +232,25 @@ the end of the window. Return a dictionary with the following fields.
   and hourly and daily UTC closes for the risk metrics.
 - `trades` contains closed trades with `symbol`, `side`, `reason`, `opened`, `closed`, `fee`,
   `funding`, and `net`. Use UTC seconds, positive costs, and signed funding. Include two-sided
-  notional `volume` for turnover. Use `Decimal`, decimal strings, or integers for amounts.
+  notional `volume` for turnover. For individual legs, include absolute `quantity`, `entry`,
+  `exit`, and `gross` to show fill details. Use `Decimal`, decimal strings, or integers for
+  amounts.
+- Optional `position_snapshots` records the complete book after all fills at a UTC second.
+  Supply one snapshot per action time in increasing order. Match `t` to the trade's
+  `opened` or `closed` time. Include an empty `positions` list when flat. Each position
+  has a `symbol` and a signed `quantity` or `weight` (a fraction of equity). Negative values
+  indicate shorts. Include the positive fill `price` when available.
+
+  ```python
+  [
+      {"t": opened, "positions": [
+          {"symbol": "BTC_USDT", "quantity": "0.01", "price": "80000", "weight": "0.08"},
+          {"symbol": "ETH_USDT", "quantity": "-0.2", "price": "2500", "weight": "-0.05"},
+      ]},
+      {"t": closed, "positions": []},
+  ]
+  ```
+
 - Optional `taker_rate` and `slippage_rate` are fractions per side. Optional `stress_net` gives
   the net USDT result of a second simulation at 15 basis points total cost per side.
 
@@ -236,9 +310,65 @@ at its first eligible signal boundary at or after the selected time.
 
 The P&L chart shows net equity minus starting capital in USDT. The report includes fees,
 funding, net return, drawdown, Sharpe ratio, volatility, APY, turnover, and holding times.
-Risk metrics use UTC daily closes, a 365-day year, and a zero risk-free rate. A dash indicates
-an unavailable metric. Use **Completed runs** to reopen a result or **Download JSON** for the
-curve, settings, and full trade ledger.
+Sharpe and annual volatility use UTC daily closes, a 365-day year, and a zero risk-free rate.
+When a strategy starts in cash, omitted closes count as zero-return days only through the last
+unchanged equity mark at or before the first trade, position snapshot, or allocation. A missing
+day during trading leaves daily risk metrics unavailable. Worst hour uses actual equity marks
+exactly one hour apart. A daily-only report cannot supply that metric.
+
+Use **Completed runs** to reopen a result or **Download JSON** for the curve, settings, and
+full trade ledger. Reopening an older report calculates missing risk metrics from the saved
+observations without rerunning the strategy or rewriting its history. The details explain
+unavailable values, including undefined Sharpe when daily volatility is zero.
+
+### Compare strategies
+
+In **Backtest**, choose a scenario and leave **All strategies** selected. **Run all** queues
+every loaded, validated variant that supports backtesting. As each variant finishes, the table
+shows its Sharpe ratio, annual volatility, drawdown, worst and best day, APY, win rate, and
+profit factor alongside the net result and trade count. Select a row to review the full report.
+
+- **Shared settings** sets the drawdown stop, decision interval, initial equity and cost
+  for compatible strategies. Each interval shows how many variants support it. For example,
+  selecting `8h` leaves a daily-only strategy on its own schedule.
+- **More shared settings** groups compatible fields such as positions per side and sizing.
+  The annual downside target controls sizing independently of the drawdown stop.
+- **Individual strategy settings** shows each variant's supported fields and inherited values.
+  Enter a value there to override a shared setting. Clear it to inherit again. **Reset settings**
+  restores all defaults. The comparison records the effective parameters for each variant.
+
+The drawdown stop is a percentage of peak equity. Set it to `0` to disable it. Each strategy
+uses its own observation and execution rules. A loss can exceed the threshold between
+observations. For older `altcoins_dynamic_rl`, `altcoins_equal_weight` and
+`altcoins_risk_weighted` uploads without a native stop, the dashboard checks completed
+equity marks during backtests. On a breach it replays up to that mark, verifies the equity
+path and uses the allocation study's free final redemption. The account stays in cash through
+the remaining window. The 15 bp stress replay has an independent stop. This compatibility
+setting only applies to backtests and leaves the uploaded script and Shadow settings unchanged.
+
+The comparison endpoint accepts `POST /api/backtest/all?scenario=1y` with an optional JSON
+object mapping variant IDs to parameter dictionaries. Use strings for parameter values.
+Shared `option.<key>` query values apply to every variant declaring the key and must be valid
+for each unless overridden in the body. The browser resolves mixed schedules per variant.
+The server validates all settings before starting the queue.
+
+The worker runs one strategy at a time. Select a completed row or use **Show details for**
+to switch the chart, metrics, configuration, trade history and download. A failed strategy
+shows its error and the next variant runs. **Stop** stops the active replay and skips the
+remaining queue. Completed reports remain available. **Saved comparisons** lists recent
+comparisons for the chosen scenario.
+
+Expand a **Trade history** row to inspect the positions after entry and after exit or
+rebalance. The dashboard shows reported holdings or timestamped `allocations` weights,
+including cash. For individual long and short trades it can also reconstruct the open legs
+from their timestamps, grouping fills in the same second. A leg is open from `opened`
+up to, but excluding, `closed`. The dashboard marks missing details as unavailable.
+
+For the standalone version 1 Binance–Gate basket exports, the isolated worker observes
+the primary book at rebalance and records filled quantities, prices and weights relative to
+pre-fee equity. This compatibility reader depends on the original exporter layout and
+skips capture if a Python profiler is already active. New plugins should supply
+`position_snapshots` directly. Rerun older basket reports to capture missing positions.
 
 ### Shadow execution
 
@@ -247,12 +377,109 @@ variant can run independently. Select **Recorded runs** to inspect an earlier se
 The equity chart, fees, funding, positions and journal refer to the displayed run.
 The dashboard saves the resolved options with its snapshots, records equity at journal
 events and samples active sessions each minute in `runs.sqlite3`. Older journals retain
-their available samples. Restarting the server marks unfinished sessions as interrupted.
+their available samples.
+
+#### Resume a Shadow test
+
+Restart the dashboard with the same state directory, strategy source and feed settings.
+After a clean shutdown or crash, compatible active sessions resume automatically from the
+last committed checkpoint. Select the strategy in **Shadow** and look for `resumed` in
+the journal. The original run ID, settings, positions, costs and history stay together.
+**Stop shadow** ends the run permanently. Stopped and failed runs stay closed. Only one
+dashboard process can manage the same state directory.
+
+The current TestStrategy allocation, Binance–Gate basket and altcoin pair exports have
+[recovery support](shadow_recovery.py). The dashboard does not simulate trades during
+downtime. Each strategy handles overdue observations and missing feeds. Check the first
+fresh marks and funding after a restart.
+
+For an interrupted run, choose **Shadow → Recorded runs** and select the latest run for
+that strategy. **Resume shadow** retries restoration with its saved parameters. If the
+script changed, load the original version first. Older journals without a checkpoint can
+recover only untouched allocation or basket accounts whose schedule can be reconstructed.
+Older journals lack a script fingerprint, so check the source yourself before resuming.
+If recovery fails, the recorded account remains available for inspection. Select the
+blank entry in **Recorded runs** to start a separate test.
+
+#### Fee lookup
 
 The dashboard and testnet CLI read `gate_dashboard/.env`. Keep the file owner-readable only
 (`chmod 600 gate_dashboard/.env` on Unix). Process environment values override file values.
 `GATE_FEE_KEY` and `GATE_FEE_SECRET` configure the optional account fee lookup. Use a
 read-only profile. Each imported strategy defines its own execution and cost model.
+
+## Gate markets in Nautilus
+
+In **Node & testnet → Nautilus market-data node**, select a market. For options, enter an
+underlying such as `BTC_USDT` or `AAPL`. Choose **Find symbols**, select a Gate symbol, and start
+the node. An empty perpetual symbol keeps the original seven-instrument selection. Other markets
+require an explicit symbol. Stop the node before changing markets.
+
+| Market | Product | API v4 path | Nautilus instrument |
+| --- | --- | --- | --- |
+| Perpetual futures (永续合约) | `futures` | [`/futures/{settle}`](https://github.com/gate/gateapi-python/blob/master/docs/FuturesApi.md) | `CryptoPerpetual` |
+| Delivery futures (交割合约) | `delivery` | [`/delivery/usdt`](https://github.com/gate/gateapi-python/blob/master/docs/DeliveryApi.md) | `CryptoFuture` |
+| Crypto options (期权) | `options` | [`/options`](https://github.com/gate/gateapi-python/blob/master/docs/OptionsApi.md) | `CryptoOption` |
+| Stock options | `stock_options` | [`/stock_options`](https://github.com/gate/gateapi-python/blob/master/docs/StockOptionsApi.md) | `OptionContract` |
+| TradFi CFDs | `tradfi` | [`/tradfi`](https://github.com/gate/gateapi-python/blob/master/docs/CFDApi.md) | `Cfd` |
+| TradFi stocks | `tradfi_spot` | [`/stock`](https://github.com/gate/gateapi-python/blob/master/docs/StockApi.md) | `Equity` |
+
+The public worker accepts the same product names from the terminal.
+
+```bash
+python/.venv/bin/python -m gate_dashboard.native -m gate_dashboard.nautilus_node --product tradfi --symbol XAUUSD
+```
+
+For a strategy, use `GateDataConfig(product="options", symbols=(symbol,))` and
+`instrument_id(GateProduct.OPTIONS, symbol)` from [instruments.py](instruments.py).
+Use one product per node. The public perpetual feed uses WebSockets for direct USDT and the
+configured USD1 contracts. Funding applies only to perpetuals. Other products poll REST with a
+two-second pause between cycles and a maximum of five instruments per node. Delivery and crypto
+options also sample marks and the most recent 100 trades. Bursts can exceed that window.
+Stock, stock-option, and CFD prices have no published depth. Public quote ticks use zero sizes
+for these products. A closed market or an empty book can leave the node waiting for a quote.
+
+### Simulated orders
+
+Use [build_sandbox_node](sandbox.py) to attach a Nautilus strategy to public Gate data and a
+local zero-fee matching engine. For a price-only market, explicitly specify simulated liquidity
+per side. For example, the following command uses one simulated share and caps each order at
+1,000 USD.
+
+```bash
+python/.venv/bin/python -m gate_dashboard.native -m gate_dashboard.sandbox_smoke \
+  --product tradfi_spot --symbol AAPL --simulated-quote-size 1 --max-notional 1000
+```
+
+The check needs recent two-sided quotes. It cancels a resting order, opens a simulated position
+and closes it. Use the current Gate contract symbol for dated products. Stock and CFD sandboxes
+use USD. The native equity model takes whole shares. CFDs use underlying units because Gate's
+public symbol list omits MT5 contract volume. Stock-option metadata provides an expiry date only.
+The instrument uses 16:00 New York time on that date, without early-close adjustments.
+The sandbox models fills and position changes. It does not model exercise, assignment, or venue
+settlement. The historical funding and basis studies remain perpetual-specific.
+
+### Execution boundaries
+
+- The dashboard's armed check stays on BTC and ETH USDT perpetuals. For a dedicated crypto
+  testnet strategy, pass `product="delivery"` or `product="options"` to
+  [GateExecutionConfig](nautilus_execution.py) and the exact contracts to `build_testnet_node`.
+  Use separate account tags and journals. Only perpetuals support private WebSocket notifications.
+  Delivery and crypto-option orders require integer contracts. Crypto-option sales must reduce
+  existing exposure. The cap uses the larger of underlying price and option premium times the
+  multiplier and absolute contract count.
+- The [options fills schema](https://github.com/gate/gateapi-python/blob/master/docs/OptionsMyTrade.md)
+  does not guarantee a fee. Native reconciliation requires an explicit trade fee and blocks further
+  orders while a fill cannot be reconciled.
+- [GateTradFiTestnet](tradfi.py) provides signed REST operations for environments exposing those
+  routes. Stock options support day and GTC limits. Stocks support day limits across all sessions,
+  including fractional shares where enabled. CFDs use trigger prices and signed quantities in
+  Gate lots. The trigger cap checks requested notional and cannot guarantee the execution price.
+  Stock options return an order ID. Stocks and CFDs return a task ID. Confirm the actual order
+  before cancellation. An uncertain submission must be reconciled before any retry.
+- Gate testnet availability varies. The stock, stock-option and CFD routes returned HTTP 404
+  during public checks. Use native sandbox execution for these products. No adapter falls back
+  to production for orders.
 
 ## Gate testnet
 
@@ -282,7 +509,7 @@ An unresolved submission stays associated with its original journal even if anot
 launches with a different state directory.
 
 ```bash
-python/.venv/bin/python -m gate_dashboard.testnet_node \
+python/.venv/bin/python -m gate_dashboard.native -m gate_dashboard.testnet_node \
   --journal "$HOME/.gate-dashboard/testnet.sqlite3" \
   --arm-testnet --max-notional 100
 ```
@@ -297,13 +524,14 @@ with `SandboxExecutionClient` and public Gate market data. It uses simulated bal
 no credentials, and verifies the local cache ends with zero open orders and positions.
 
 ```bash
-python/.venv/bin/python -m gate_dashboard.sandbox_smoke
+python/.venv/bin/python -m gate_dashboard.native -m gate_dashboard.sandbox_smoke
 ```
 
 ## Verify the implementation
 
 ```bash
-bash scripts/strip-adapter-env.bash python/.venv/bin/python -m unittest discover -s gate_dashboard/tests
+cargo test --locked --manifest-path gate_dashboard/native/Cargo.toml
+bash scripts/strip-adapter-env.bash python/.venv/bin/python -m gate_dashboard.native -m unittest discover -s gate_dashboard/tests
 ```
 
 The suite includes the [test-only strategy](tests/test_strategy_imports.py), offline import

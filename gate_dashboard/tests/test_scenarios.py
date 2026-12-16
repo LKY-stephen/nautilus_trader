@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 from decimal import Decimal
+from math import sqrt
 from pathlib import Path
+from statistics import mean, stdev
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -149,6 +151,93 @@ class TestScenarioData(unittest.TestCase):
         result["curve"].pop()
         with self.assertRaisesRegex(ValueError, "entire requested period"):
             _report(result, request, "Example")
+
+
+class TestPerformance(unittest.TestCase):
+    def setUp(self):
+        self.report = {
+            "start": 19 * HOUR,
+            "end": 5 * DAY,
+            "curve": [
+                {"t": 19 * HOUR, "c": "100"},
+                {"t": 3 * DAY, "c": "100.00"},
+                {"t": 4 * DAY, "c": "110"},
+                {"t": 5 * DAY, "c": "104.5"},
+            ],
+            "trades": [{"opened": 3 * DAY, "closed": 5 * DAY, "net": "4.5"}],
+            "net": "4.5",
+            "wins": 1,
+        }
+
+    def test_cash_before_first_reset_counts_partial_and_full_utc_days(self):
+        metrics = performance(self.report)
+        daily = [0, 0, 0, 0.1, -0.05]
+        self.assertAlmostEqual(
+            float(metrics["sharpe"]), mean(daily) / stdev(daily) * sqrt(365)
+        )
+        self.assertAlmostEqual(float(metrics["annual_vol"]), stdev(daily) * sqrt(365))
+        self.assertEqual(metrics["worst_day"], D("-0.05"))
+        self.assertEqual(metrics["best_day"], D("0.1"))
+        self.assertIsNone(metrics["worst_hour"])
+        self.assertEqual(len(self.report["curve"]), 4)
+
+    def test_missing_marks_during_possible_exposure_are_never_filled(self):
+        for change in (
+            {
+                "trades": [
+                    *self.report["trades"],
+                    {"opened": DAY, "closed": 2 * DAY, "net": 0},
+                ]
+            },
+            {
+                "position_snapshots": [
+                    {"t": DAY, "positions": [{"symbol": "BTC_USDT", "quantity": 1}]}
+                ]
+            },
+            {"allocations": [{"t": DAY, "cash": "0.2"}]},
+            {
+                "curve": [
+                    self.report["curve"][0],
+                    {"t": 3 * DAY, "c": "99"},
+                    *self.report["curve"][2:],
+                ]
+            },
+            {"curve": [*self.report["curve"][:2], self.report["curve"][-1]]},
+        ):
+            with self.subTest(change=change):
+                metrics = performance({**self.report, **change})
+                for field in ("sharpe", "annual_vol", "worst_day", "best_day"):
+                    self.assertIsNone(metrics[field])
+                self.assertEqual(metrics["return"], D("0.045"))
+
+    def test_flat_cash_only_has_zero_volatility_and_undefined_sharpe(self):
+        self.report.update(net=0, trades=[], wins=0, end=3 * DAY)
+        self.report["curve"] = self.report["curve"][:2]
+        metrics = performance(self.report)
+        self.assertEqual(metrics["annual_vol"], 0)
+        self.assertEqual(metrics["worst_day"], 0)
+        self.assertIsNone(metrics["sharpe"])
+        self.assertIsNone(metrics["win_rate"])
+        self.assertIsNone(metrics["worst_hour"])
+
+    def test_hourly_return_uses_real_marks_even_with_intermediate_points(self):
+        report = {
+            **self.report,
+            "start": 0,
+            "end": 2 * HOUR,
+            "curve": [
+                {"t": 0, "c": "100"},
+                {"t": HOUR // 2, "c": "110"},
+                {"t": HOUR, "c": "95"},
+                {"t": 2 * HOUR, "c": "104.5"},
+            ],
+            "trades": [{"opened": 0, "closed": 2 * HOUR, "net": "4.5"}],
+        }
+        metrics = performance(report)
+        self.assertEqual(metrics["worst_hour"], D("-0.05"))
+        self.assertEqual(metrics["worst_day"], D("0.045"))
+        self.assertIsNone(metrics["annual_vol"])
+        self.assertIsNone(metrics["sharpe"])
 
 
 class TestScenarioImport(unittest.IsolatedAsyncioTestCase):

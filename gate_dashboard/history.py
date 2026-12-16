@@ -134,13 +134,7 @@ class MarketHistory:
         if not isinstance(spec, dict) or spec.get("name") != symbol:
             raise GateError(f"Invalid contract for {symbol}")
 
-        if (
-            spec.get("enable_decimal") is True
-            and number(spec.get("order_size_min")) == 0
-        ):
-            Contract.parse({**spec, "order_size_min": "1"})
-        else:
-            Contract.parse(spec)
+        Contract.historical(spec)
         interval = number(spec.get("funding_interval"))
         if interval is None or interval <= 0 or interval % HOUR:
             raise GateError(f"Invalid funding interval for {symbol}")

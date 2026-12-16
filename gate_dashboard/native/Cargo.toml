@@ -1,0 +1,38 @@
+[package]
+name = "gate-desk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "gate_manager"
+crate-type = ["rlib", "cdylib"]
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+nautilus-backtest = { path = "../../crates/backtest" }
+nautilus-common = { path = "../../crates/common" }
+nautilus-core = { path = "../../crates/core" }
+nautilus-execution = { path = "../../crates/execution" }
+nautilus-indicators = { path = "../../crates/indicators" }
+nautilus-model = { path = "../../crates/model", features = ["high-precision"] }
+nautilus-pyo3 = { path = "../../crates/pyo3", default-features = false, features = ["arrow", "high-precision"] }
+nautilus-sandbox = { path = "../../crates/adapters/sandbox", features = ["python"] }
+nautilus-trading = { path = "../../crates/trading" }
+
+anyhow = "1"
+pyo3 = "=0.30.1"
+rust_decimal = "1"
+serde_json = "1"
+
+[dev-dependencies]
+rstest = { version = "0.29.1", default-features = false }
+
+[patch.crates-io]
+pyo3-stub-gen = { path = "../../crates/pyo3-stubgen/src/metadata" }
+
+[profile.dev]
+debug = false
+incremental = false

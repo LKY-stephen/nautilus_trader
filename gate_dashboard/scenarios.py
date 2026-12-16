@@ -33,6 +33,11 @@ SCENARIOS = {
 }
 
 
+# The compiled strategies can also run on a short, complete archive. Keep the
+# version 1 study identifiers and dates unchanged for imported strategies.
+NATIVE_SCENARIOS = {"14d": ("14 days", END - 14 * DAY), **SCENARIOS}
+
+
 def archived_funding(
     root: Path, symbol: str, start: int, end: int
 ) -> tuple[dict, dict]:

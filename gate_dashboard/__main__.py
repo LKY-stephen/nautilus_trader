@@ -1,9 +1,10 @@
 """Serve the standalone application on loopback."""
 
 import argparse
+import sys
 from pathlib import Path
 
-import uvicorn
+from .native import embedded, launch
 
 
 def main() -> None:
@@ -20,6 +21,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.validate_strategies and not args.strategy_root:
         parser.error("--validate-strategies requires --strategy-root")
+    if not embedded():
+        launch(["-m", "gate_dashboard", *sys.argv[1:]])
+
+    import uvicorn
+
     from .service import create_app
 
     app = create_app(args.strategy_root, validate_all=args.validate_strategies)

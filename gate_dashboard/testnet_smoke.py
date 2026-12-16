@@ -8,20 +8,37 @@ from nautilus_trader.model import OrderSide, TimeInForce
 from nautilus_trader.trading import Strategy, StrategyConfig
 
 from .gate import Credentials, GateError, GateTestnet
+from .instruments import instrument_id
 from .nautilus_execution import as_price, as_quantity, decimal_field, profile_balance
-from .nautilus_node import BY_SYMBOL
+from .products import GateProduct
 
 
 class OrderLifecycle(Strategy):
     """Place one resting and one capped IOC order per contract, then close any fill."""
 
-    def __new__(cls, symbols: tuple[str, ...], cap: Decimal, finished: asyncio.Event):
+    def __new__(
+        cls,
+        symbols: tuple[str, ...],
+        cap: Decimal,
+        finished: asyncio.Event,
+        *,
+        product: GateProduct = GateProduct.FUTURES,
+    ):
         return super().__new__(cls, StrategyConfig(use_uuid_client_order_ids=True))
 
     def __init__(
-        self, symbols: tuple[str, ...], cap: Decimal, finished: asyncio.Event
+        self,
+        symbols: tuple[str, ...],
+        cap: Decimal,
+        finished: asyncio.Event,
+        *,
+        product: GateProduct = GateProduct.FUTURES,
     ) -> None:
         self.symbols = symbols
+        self.product = product
+        self.identifiers = {
+            symbol: instrument_id(product, symbol) for symbol in symbols
+        }
         self.cap = cap
         self.finished = finished
         self.index = 0
@@ -35,25 +52,29 @@ class OrderLifecycle(Strategy):
 
     def on_start(self) -> None:
         for symbol in self.symbols:
-            self.subscribe_quotes(BY_SYMBOL[symbol])
+            self.subscribe_quotes(self.identifiers[symbol])
 
     def on_quote(self, quote) -> None:
         if (
             self.finished.is_set()
             or self.order is not None
-            or quote.instrument_id != BY_SYMBOL[self.symbols[self.index]]
+            or quote.instrument_id != self.identifiers[self.symbols[self.index]]
         ):
             return
         delay = self.clock.timestamp_ns() - quote.ts_event
         if not 0 <= delay < 3_000_000_000:
             return
         instrument = self.cache.instrument(quote.instrument_id)
-        if not instrument or not instrument.min_quantity:
+        if not instrument or (
+            not instrument.min_quantity and self.product != GateProduct.TRADFI
+        ):
             self.fail("Missing instrument metadata")
             return
         tick = instrument.price_increment.as_decimal()
-        minimum = instrument.min_quantity.as_decimal().to_integral_value(
-            rounding=ROUND_UP
+        minimum = (
+            (instrument.min_quantity or instrument.size_increment)
+            .as_decimal()
+            .to_integral_value(rounding=ROUND_UP)
         )
         side = OrderSide.SELL if self.stage == "reduce" else OrderSide.BUY
         price = (

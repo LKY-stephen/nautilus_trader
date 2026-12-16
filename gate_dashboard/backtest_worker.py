@@ -8,10 +8,12 @@ from contextlib import redirect_stdout
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .allocation_replay import backtest_plugin
+from .basket_replay import replay_with_positions
 from .gate import GateError
 from .history import open_history
 from .performance import performance
-from .scenarios import END, MARKET, SCENARIOS
+from .scenarios import END, MARKET, NATIVE_SCENARIOS, SCENARIOS
 from .strategy_imports import BacktestRequest, StrategyRegistry
 from .strategy_uploads import UploadStore
 
@@ -26,6 +28,37 @@ def _amount(value: object) -> Decimal:
     if not amount.is_finite():
         raise ValueError("Expected a finite backtest amount")
     return amount
+
+
+def _check_positions(snapshots: list, request: BacktestRequest) -> None:
+    """Validate complete post-action books, including explicit empty books."""
+    if not isinstance(snapshots, list):
+        raise TypeError("Expected a list of position snapshots")
+    previous = request.start - 1
+    for snapshot in snapshots:
+        if (
+            not isinstance(snapshot, dict)
+            or type(snapshot.get("t")) is not int
+            or not previous < snapshot["t"] <= request.end
+            or not isinstance(snapshot.get("positions"), list)
+        ):
+            raise ValueError("Expected ordered position snapshots in UTC seconds")
+        previous = snapshot["t"]
+        for row in snapshot["positions"]:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("symbol"), str)
+                or not row["symbol"]
+                or not ("quantity" in row or "weight" in row)
+            ):
+                raise ValueError(
+                    "Expected position symbol and signed quantity or weight"
+                )
+            for field in ("quantity", "weight"):
+                if field in row:
+                    _amount(row[field])
+            if "price" in row and _amount(row["price"]) <= 0:
+                raise ValueError("Expected a positive position price")
 
 
 def _report(result: dict, request: BacktestRequest, name: str) -> dict:
@@ -52,6 +85,9 @@ def _report(result: dict, request: BacktestRequest, name: str) -> dict:
         drawdown = max(drawdown, (peak - equity) / peak)
     if curve[0]["t"] != request.start or previous != request.end:
         raise ValueError("Equity curve must cover the entire requested period")
+
+    if "position_snapshots" in result:
+        _check_positions(result["position_snapshots"], request)
 
     commission = funding = realized = Decimal(0)
     wins = 0
@@ -103,15 +139,16 @@ def _imported(args: argparse.Namespace) -> dict:
         enabled = registry.attach_uploads(UploadStore(args.history_db.parent))
         if args.package not in enabled:
             raise ValueError("Uploaded strategy is not active")
-    plugin = registry.validate(args.package)
+    plugin = backtest_plugin(registry.validate(args.package))
+    windows = NATIVE_SCENARIOS if plugin.native_strategy else SCENARIOS
     if (
-        not plugin.backtest
+        not plugin.supports_backtest
         or args.strategy not in plugin.variants
-        or args.period not in SCENARIOS
+        or args.period not in windows
     ):
         raise ValueError("Strategy does not support this backtest")
     options = plugin.resolve_options(json.loads(args.options))
-    label, start = SCENARIOS[args.period]
+    label, start = windows[args.period]
     with open_history(args.history_db, MARKET, start, END) as history:
         request = BacktestRequest(
             variant=args.strategy,
@@ -122,9 +159,15 @@ def _imported(args: argparse.Namespace) -> dict:
             data_root=MARKET,
             history=history,
         )
-        result = _report(
-            plugin.backtest(request), request, plugin.variants[args.strategy]
-        )
+        if plugin.native_strategy is not None:
+            from .engine import portfolio, pullback
+
+            runner = pullback if plugin.native_strategy == "rsi_pullback" else portfolio
+            raw = runner(request, args.history_db.parent / "catalogs")
+        else:
+            raw = replay_with_positions(plugin.backtest, request)
+            raw = {**raw, "report_version": 1, "engine": "Version 1 plugin"}
+        result = _report(raw, request, plugin.variants[args.strategy])
         result["history"] = {"requests": history.requests, "inserted": history.inserted}
     result["package"] = args.package
     result["options"] = options

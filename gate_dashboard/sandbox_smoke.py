@@ -1,66 +1,45 @@
 """Verify Gate public data with the native Nautilus sandbox execution client."""
 
+import argparse
 import asyncio
 import json
 from collections import Counter
 from decimal import Decimal
 
-from nautilus_trader.adapters.sandbox import (
-    SandboxExecutionClientConfig,
-    SandboxExecutionClientFactory,
-)
-from nautilus_trader.common import Environment, LoggerConfig, LogLevel
-from nautilus_trader.config import RoutingConfig
-from nautilus_trader.execution import MakerTakerFeeModel
-from nautilus_trader.live import LiveNode
-from nautilus_trader.model import (
-    AccountId,
-    AccountType,
-    BookType,
-    Currency,
-    Money,
-    OmsType,
-    TraderId,
-)
-
 from .gate import UNIVERSE, GateError
-from .nautilus_node import VENUE, GateDataConfig, GateDataFactory, run_node
+from .nautilus_node import VENUE, run_node
+from .products import GateProduct
+from .sandbox import build_sandbox_node
 from .testnet_smoke import OrderLifecycle
 
 SYMBOLS = UNIVERSE["usdt"][:2]
 
 
 async def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run a local Gate order lifecycle using public data"
+    )
+    parser.add_argument(
+        "--product",
+        type=GateProduct,
+        choices=list(GateProduct),
+        default=GateProduct.FUTURES,
+    )
+    parser.add_argument("--symbol", action="append")
+    parser.add_argument("--max-notional", type=Decimal, default=Decimal(100))
+    parser.add_argument("--simulated-quote-size", type=Decimal, default=Decimal(0))
+    args = parser.parse_args()
+    if args.product != GateProduct.FUTURES and not args.symbol:
+        parser.error("Select an instrument with --symbol")
+    if not args.max_notional.is_finite() or args.max_notional <= 0:
+        parser.error("Select a positive notional cap")
+    symbols = tuple(args.symbol) if args.symbol else SYMBOLS
     finished = asyncio.Event()
-    lifecycle = OrderLifecycle(SYMBOLS, Decimal(100), finished)
-    node = (
-        LiveNode.builder(
-            "Gate Sandbox Fixture", TraderId("GATE-SHADOW-001"), Environment.SANDBOX
-        )
-        .with_logging(LoggerConfig(stdout_level=LogLevel.WARNING))
-        .with_reconciliation(False)
-        .add_data_client(
-            "GATE_IO",
-            GateDataFactory,
-            GateDataConfig(symbols=SYMBOLS),
-            RoutingConfig(venues=["GATE_IO"]),
-        )
-        .add_simulated_exec_client(
-            "GATE_IO",
-            SandboxExecutionClientFactory(),
-            SandboxExecutionClientConfig(
-                VENUE,
-                [Money.from_str("10000 USDT")],
-                account_id=AccountId("GATE_IO-SANDBOX"),
-                base_currency=Currency.from_str("USDT"),
-                oms_type=OmsType.NETTING,
-                account_type=AccountType.MARGIN,
-                book_type=BookType.L1_MBP,
-                liquidity_consumption=True,
-                fee_model=MakerTakerFeeModel(Decimal(0), Decimal(0)),
-            ),
-        )
-        .build()
+    lifecycle = OrderLifecycle(
+        symbols, args.max_notional, finished, product=args.product
+    )
+    node = build_sandbox_node(
+        args.product, symbols, simulated_quote_size=args.simulated_quote_size
     )
     node.add_strategy(lifecycle)
     handle = node.handle()
@@ -92,7 +71,7 @@ async def main() -> None:
         symbol: Counter(
             step for market, step, _ in lifecycle.evidence if market == symbol
         )
-        for symbol in SYMBOLS
+        for symbol in symbols
     }
     if any(set(confirmed) != required for confirmed in steps.values()):
         raise GateError("Nautilus sandbox lifecycle evidence is incomplete")

@@ -284,10 +284,11 @@ when you no longer need it.
 - Services [restart unless stopped](https://docs.docker.com/engine/containers/start-containers-automatically/)
   and rotate logs. A deliberately stopped project stays stopped. Protect `identity` like
   a password when using private HTTPS.
-- **The website restarts automatically. A shadow book needs a new start.**
-  A clean shutdown stops it. A crash marks the previous run `interrupted` at restart. Inspect
-  the journal and last positions before starting a new paper run. The system cannot safely
-  reconstruct missed fills or carry positions forward while it was offline.
+- **Active Shadow accounts with a checkpoint resume automatically.** Keep the same `state`
+  mount, strategy files and feed settings. Verify the original run ID and a `resumed`
+  journal entry after reboot. Check positions, funding and fresh marks. Missed signals
+  may be skipped. **Stop shadow** ends a session permanently. For interrupted sessions,
+  see [Resume a Shadow test](README.md#resume-a-shadow-test).
 - Before the long run, reboot with a disposable paper session. Verify the app returns, the
   journal remains visible and the selected access method works. For A, check the same private
   name over mobile data. Start the intended session afterward.

@@ -15,6 +15,15 @@ const state = {
   shadowRuns: [],
 };
 let backtestBusy = false;
+let comparisons = [];
+let displayedBatch = null;
+let backtestCount = 0;
+let comparisonParameters;
+let historyVersion = 0;
+let historyTimer;
+let selectedReport = null;
+let tradeOffset = 0;
+const comparing = () => element("research-strategy").value === "*";
 let catalogReady = false;
 let nodeBusy = false;
 let testNodeBusy = false;
@@ -102,6 +111,8 @@ function renderNode() {
   const node = state.snapshot?.node || { state: "stopped", quotes: 0 };
   detailRows("node-details", [
     ["Status", node.state[0].toUpperCase() + node.state.slice(1)],
+    ["Last instrument", node.instrument || "—"],
+    ["Bid / ask", node.bid && node.ask ? `${node.bid} / ${node.ask}` : "—"],
     ["Nautilus quote events", format(node.quotes, 0)],
     ["Nautilus trade events", format(node.trades ?? 0, 0)],
     [
@@ -109,8 +120,24 @@ function renderNode() {
       node.last_quote_at ? `${stamp(node.last_quote_at / 1000)} UTC` : "—",
     ],
   ]);
-  element("node-start").disabled =
-    nodeBusy || !["stopped", "failed"].includes(node.state);
+  const active = !["stopped", "failed"].includes(node.state);
+  if (active && node.product && !nodeBusy) {
+    const symbol = node.symbols?.length === 1 ? node.symbols[0] : "";
+    if (element("node-product").value !== node.product) {
+      element("node-product").value = node.product;
+      selectMarket();
+    }
+    element("node-symbol").value = symbol;
+    if (symbol && node.product === "options")
+      element("node-underlying").value = symbol.split("-")[0];
+    if (symbol && node.product === "stock_options")
+      element("node-underlying").value = symbol.slice(0, -15);
+  }
+  const locked = nodeBusy || active;
+  for (const control of element("node-market").elements) {
+    control.disabled = locked;
+  }
+  element("node-start").disabled = locked;
   element("node-stop").disabled =
     nodeBusy || ["stopped", "failed", "stopping"].includes(node.state);
   const test = state.snapshot?.test_node || { state: "stopped", quotes: 0 };
@@ -137,7 +164,20 @@ function renderNode() {
 function renderSnapshot(data) {
   const testWasActive = testWorkerActive(state.snapshot?.test_node);
   const historyWasAvailable = state.snapshot?.testnet_history_available;
+  const lastBatch = state.snapshot?.backtest_worker?.batch_id;
   state.snapshot = data;
+  const worker = data.backtest_worker;
+  if (
+    worker?.batch_id &&
+    worker.batch_id !== lastBatch &&
+    comparing() &&
+    !backtestBusy &&
+    catalogReady
+  ) {
+    element("research-scenario").value = worker.scenario;
+    updateScenario();
+    if (state.view === "research") refreshBacktests(worker.batch_id);
+  }
   updateBacktestControls();
   const active = Object.values(data.shadows).filter(shadowActive);
   element("top-state").textContent = state.stream
@@ -288,34 +328,78 @@ function renderPerformance(result) {
   const p = result.performance;
   element("performance").hidden = !p;
   if (!p) return;
-  detailRows("risk-metrics", [
+  const daily = p.worst_day == null ? "Daily data incomplete" : "Needs two days";
+  const noTrades = "No closed trades";
+  const stress = result.stress_slippage_rate
+    ? "15 bp spread per side plus fees"
+    : "15 bp per side";
+  function metrics(id, rows) {
+    detailRows(
+      id,
+      rows.map(([name, value, missing = "Not reported"]) => [
+        name,
+        value === "—" ? missing : value,
+      ]),
+    );
+  }
+  metrics("risk-metrics", [
     ["Net return", percent(p.return)],
-    ["APY", percent(p.apy)],
-    ["Sharpe ratio", format(p.sharpe)],
-    ["Annual volatility", percent(p.annual_vol)],
-    ["Worst hour", percent(p.worst_hour)],
-    ["Worst day", percent(p.worst_day)],
-    ["Best day", percent(p.best_day)],
-    ["Return at 15 bp per side", percent(p.stress_return)],
+    [
+      "APY",
+      percent(p.apy),
+      result.end - result.start < 86400 ? "Needs 24 hours" : "Undefined",
+    ],
+    [
+      "Sharpe ratio",
+      format(p.sharpe),
+      p.annual_vol == null ? daily : "Zero volatility",
+    ],
+    ["Annual volatility", percent(p.annual_vol), daily],
+    ["Worst hour", percent(p.worst_hour), "No hourly returns"],
+    ["Worst day", percent(p.worst_day), daily],
+    ["Best day", percent(p.best_day), daily],
+    ["Return at " + stress, percent(p.stress_return), "No stress run"],
   ]);
-  detailRows("activity-metrics", [
-    ["Win rate", percent(p.win_rate)],
-    ["Profit factor", format(p.profit_factor)],
-    ["Average P&L · USDT", signed(p.avg_trade, "", 4)],
+  metrics("activity-metrics", [
+    ["Win rate", percent(p.win_rate), noTrades],
+    [
+      "Profit factor",
+      format(p.profit_factor),
+      result.trade_count ? "No losing trades" : noTrades,
+    ],
+    ["Average P&L · USDT", signed(p.avg_trade, "", 4), noTrades],
     ["Volume · USDT", format(p.volume)],
-    ["Turnover", p.turnover == null ? "—" : format(p.turnover) + "×"],
-    ["Average hold", duration(p.avg_hold_s)],
-    ["Shortest hold", duration(p.min_hold_s)],
-    ["Longest hold", duration(p.max_hold_s)],
+    [
+      "Turnover",
+      p.turnover == null ? "—" : format(p.turnover) + "×",
+      "No volume data",
+    ],
+    ["Average hold", duration(p.avg_hold_s), noTrades],
+    ["Shortest hold", duration(p.min_hold_s), noTrades],
+    ["Longest hold", duration(p.max_hold_s), noTrades],
   ]);
-  detailRows("cost-metrics", [
+  const costs = [];
+  const switchCost = result.options?.switch_cost_bp;
+  if (switchCost != null)
+    costs.push(["One-way switch cost", switchCost + " bp"]);
+  if (result.taker_rates) {
+    for (const [symbol, fee] of Object.entries(result.taker_rates))
+      costs.push(["Fee per side · " + symbol, rate(fee)]);
+  } else if (result.taker_rate != null || switchCost == null) {
+    costs.push(["Fee per side", rate(result.taker_rate)]);
+  }
+  if (result.slippage_rate != null || switchCost == null)
+    costs.push([
+      result.report_version === 2 ? "Half-spread" : "Slippage per side",
+      rate(result.slippage_rate),
+    ]);
+  metrics("cost-metrics", [
     ["Starting equity · USDT", format(p.starting_usdt)],
     ["Ending equity · USDT", format(p.ending_usdt)],
     ["Trading fees · USDT", format(result.commission, 4)],
     ["Funding · USDT", signed(result.funding, "", 4)],
-    ["Fee per side", rate(result.taker_rate)],
-    ["Slippage per side", rate(result.slippage_rate)],
-    ["Net at 15 bp · USDT", signed(result.stress_net)],
+    ...costs,
+    ["Net at " + stress + " · USDT", signed(result.stress_net), "No stress run"],
     ["Missing frames", format(result.missing_frames, 0)],
   ]);
 }
@@ -334,7 +418,16 @@ function renderBacktest(result) {
     " to " +
     stamp(result.end) +
     " UTC · Simulated fills";
-  status.classList.toggle("warning", Boolean(result.depleted_at));
+  if (result.engine) status.textContent += " · " + result.engine;
+  if (result.engine_version) status.textContent += " " + result.engine_version;
+  if (result.fill_model) status.textContent += " · " + result.fill_model;
+  status.classList.toggle(
+    "warning",
+    Boolean(result.depleted_at || result.drawdown_stop_at),
+  );
+  if (result.drawdown_stop_at)
+    status.textContent +=
+      " · Drawdown stop triggered " + stamp(result.drawdown_stop_at) + " UTC.";
   if (result.depleted_at)
     status.textContent +=
       " · Capital exhausted " +
@@ -355,7 +448,11 @@ function renderBacktest(result) {
       format(result.trade_count, 0),
       result.wins + " profitable",
     ),
-    metric("Max drawdown", percent(result.drawdown), "Marked equity"),
+    metric(
+      "Max drawdown",
+      percent(result.drawdown),
+      drawdownSetting(result.options) || "Marked equity",
+    ),
     metric(
       "Funding",
       signed(result.funding, " USDT"),
@@ -383,6 +480,10 @@ function renderBacktest(result) {
       : []),
   );
   const table = element("trade-table");
+  const accounting = element("trade-accounting");
+  accounting.hidden = !result.accounting;
+  accounting.textContent = result.accounting || "";
+  tradeOffset = 0;
   table.replaceChildren();
   if (!result.trades.length) {
     const empty = make(
@@ -399,18 +500,172 @@ function renderBacktest(result) {
   drawCharts();
 }
 
+function positionsAt(result, t) {
+  const snapshot = result.position_snapshots?.find?.((row) => row.t === t);
+  if (snapshot)
+    return { rows: snapshot.positions, source: "Reported positions" };
+  const allocation = result.allocations?.find?.((row) => row.t === t);
+  if (allocation) {
+    const rows = Object.entries(allocation)
+      .filter(([key]) => key !== "t")
+      .map(([symbol, weight]) => ({ symbol, weight }));
+    return { rows, source: "Allocation weights", allocation: true };
+  }
+  if (t === result.end) return { rows: [], source: "End of window" };
+  if (result.position_snapshots || result.allocations) return null;
+  // Group simultaneous fills at the UTC second used by the historical ledger.
+  const legs = result.trades.filter((leg) => leg.opened <= t && t < leg.closed);
+  if (legs.some((leg) => !/^(long|short)$/i.test(leg.side))) return null;
+  return {
+    source: "Reconstructed from trade times · simultaneous fills grouped",
+    rows: legs.map((leg) => ({
+      symbol: leg.symbol || result.symbol,
+      side: leg.side,
+      quantity: leg.quantity,
+      price: leg.entry,
+    })),
+  };
+}
+
+function positionPanel(title, result, time) {
+  const section = make("section", null, "position-panel");
+  const header = make("h3", title);
+  section.append(header, make("p", stamp(time) + " UTC"));
+  const book = positionsAt(result, time);
+  if (!book) {
+    section.append(
+      make(
+        "p",
+        "This run did not record a position breakdown at this time.",
+        "position-note",
+      ),
+    );
+    return section;
+  }
+  if (!book.rows.length) {
+    section.append(make("strong", "No open positions", "position-note"));
+    return section;
+  }
+  const list = make("div", null, "position-list");
+  let longs = 0,
+    shorts = 0;
+  for (const row of book.rows) {
+    const item = make("div", null, "holding");
+    const size = Number(row.quantity ?? row.weight);
+    const direction =
+      row.side || (size < 0 ? "Short" : size > 0 ? "Long" : "Flat");
+    const color = direction.toLowerCase() === "short" ? "down" : "up";
+    const name = make("strong", row.symbol);
+    item.append(name);
+    if (!book.allocation) {
+      if (direction.toLowerCase() === "short") shorts++;
+      if (direction.toLowerCase() === "long") longs++;
+      name.append(make("span", direction, color));
+    }
+    if (row.weight != null) {
+      const weight = make(
+        "span",
+        percent(row.weight),
+        book.allocation ? "" : color,
+      );
+      weight.title = String(row.weight) + " of equity";
+      item.append(weight);
+      const track = make("div", null, "weight-track");
+      const bar = make("div", null, color);
+      bar.style.width = Math.min(100, Math.abs(Number(row.weight)) * 100) + "%";
+      track.append(bar);
+      item.append(track);
+    }
+    if (!book.allocation) {
+      const amount =
+        row.quantity == null
+          ? "Quantity unavailable"
+          : "Qty " + String(row.quantity).replace(/^-/, "");
+      item.append(
+        make("small", amount + (row.price == null ? "" : " @ " + row.price)),
+      );
+    }
+    list.append(item);
+  }
+  if (!book.allocation)
+    header.append(make("span", longs + " long · " + shorts + " short"));
+  section.append(list, make("p", book.source, "position-note"));
+  return section;
+}
+
+function tradeDetails(trade, result) {
+  const box = make("div", null, "trade-inspector");
+  const summary = make("dl", null, "trade-facts");
+  for (const [label, value] of [
+    ["Held", duration(trade.closed - trade.opened)],
+    ["Group", trade.group],
+    ["Quantity", trade.quantity],
+    ["Entry", trade.entry],
+    ["Exit", trade.exit],
+    ["Volume · USDT", trade.volume],
+    ["Gross · USDT", trade.gross],
+    ["Fees · USDT", trade.fee],
+    ["Funding · USDT", trade.funding],
+    ["Net · USDT", trade.net],
+  ]) {
+    if (value == null) continue;
+    const fact = make("div");
+    fact.append(make("dt", label), make("dd", String(value)));
+    summary.append(fact);
+  }
+  const positions = make("div", null, "position-panels");
+  positions.append(
+    positionPanel("After entry", result, trade.opened),
+    positionPanel(
+      trade.reason === "Rebalance" ? "After rebalance" : "After exit",
+      result,
+      trade.closed,
+    ),
+  );
+  box.append(summary, positions);
+  return box;
+}
+
 function showMoreTrades() {
   const result = state.result;
   const table = element("trade-table");
   const count = result.trades.length;
-  const offset = count ? table.rows.length : 0;
+  const offset = tradeOffset;
   const trades = result.trades.slice(
     Math.max(0, count - offset - 100),
     count - offset,
   );
   for (const trade of trades.reverse()) {
-    rowValues(table.insertRow(), [
-      [stamp(trade.closed)],
+    const row = table.insertRow();
+    row.classList.add("clickable");
+    const toggle = make("button", stamp(trade.closed), "trade-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute(
+      "aria-label",
+      "Positions for " +
+        (trade.symbol || result.symbol) +
+        " · " +
+        stamp(trade.closed) +
+        " UTC",
+    );
+    let details;
+    row.addEventListener("click", () => {
+      if (details) {
+        details.remove();
+        details = null;
+      } else {
+        details = make("tr", null, "trade-details");
+        const cell = details.insertCell();
+        cell.colSpan = 7;
+        cell.append(tradeDetails(trade, result));
+        row.after(details);
+      }
+      toggle.setAttribute("aria-expanded", String(Boolean(details)));
+      row.classList.toggle("selected", Boolean(details));
+    });
+    rowValues(row, [
+      [toggle],
       [trade.symbol || result.symbol],
       [
         trade.side,
@@ -422,6 +677,7 @@ function showMoreTrades() {
       [signed(trade.net, "", 4), tone(trade.net)],
     ]);
   }
+  tradeOffset += trades.length;
   element("trade-count").textContent =
     offset +
     trades.length +
@@ -431,93 +687,288 @@ function showMoreTrades() {
   element("more-trades").hidden = offset + trades.length >= count;
 }
 
-async function refreshBacktests() {
+function clearReport(message) {
+  selectedReport = null;
+  state.result = null;
+  element("research-results").hidden = true;
+  const status = element("research-status");
+  status.classList.remove("error", "warning");
+  status.textContent = message;
+}
+
+async function loadReport(id) {
+  if (!id || id === selectedReport) return;
+  clearReport("Loading the selected strategy…");
+  selectedReport = id;
   try {
-    const strategy = element("research-strategy").value;
-    const rows = strategy
-      ? await request("/api/backtest?" + new URLSearchParams({ strategy }))
-      : [];
-    if (strategy !== element("research-strategy").value) return;
-    const select = element("backtest-history");
-    const selected = select.value;
-    const scenarios = new Map(
-      Array.from(element("research-scenario").options, (o) => [
-        o.value,
-        o.text,
-      ]),
-    );
-    const placeholder = make("option", "Select a completed run");
-    placeholder.value = "";
-    select.replaceChildren(
-      placeholder,
-      ...rows.map((row) => {
-        const option = make(
-          "option",
-          [
-            row.symbol,
-            scenarios.get(row.scenario),
-            stamp(row.created ? row.created / 1000 : row.end) + " UTC",
-            signed(row.net, " USDT"),
-            describeOptions(row.options),
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        );
-        option.value = row.id;
-        return option;
-      }),
-    );
-    if (rows.some((row) => row.id === selected)) select.value = selected;
+    const data = await request("/api/backtest/" + encodeURIComponent(id));
+    if (selectedReport === id) renderBacktest(data);
   } catch (error) {
-    element("research-status").textContent = error.message;
+    if (selectedReport !== id) return;
+    clearReport(error.message);
+    element("research-status").classList.add("error");
   }
 }
 
-async function showStoredBacktest() {
-  const select = element("backtest-history");
-  const id = select.value;
-  if (!id) return;
+function chooseResult(id) {
+  element("comparison-strategy").value = id;
+  for (const button of element("comparison-table").querySelectorAll("button")) {
+    const selected = button.value === id;
+    button.setAttribute("aria-pressed", String(selected));
+    button.closest("tr").classList.toggle("selected", selected);
+  }
+  loadReport(id);
+}
+
+function comparisonSummary(batch) {
+  const done = batch.items.filter((row) => row.state === "completed").length;
+  const failed = batch.items.filter((row) => row.state === "failed").length;
+  const running = batch.items.find((row) => row.state === "running");
+  return [
+    done + " of " + batch.items.length + " completed",
+    failed ? failed + " failed" : "",
+    running ? "Running " + running.symbol : "",
+    batch.state === "stopped" ? "Stopped" : "",
+    batch.error,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function drawdownSetting(options) {
+  const limit = options?.max_drawdown_pct;
+  if (limit == null) return "";
+  return Number(limit) === 0 ? "Stop disabled" : limit + "% stop";
+}
+
+function runSettings(options) {
+  return [options?.decision_interval, drawdownSetting(options)]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function showComparison(batch) {
+  const same = batch.id === displayedBatch?.id;
+  if (same && JSON.stringify(batch) === JSON.stringify(displayedBatch)) return;
+  displayedBatch = batch;
+  element("comparison").hidden = false;
+  element("comparison-progress").textContent = comparisonSummary(batch);
+  const table = element("comparison-table");
+  const options = element("comparison-strategy");
+  const focused = table.contains(document.activeElement)
+    ? document.activeElement.value
+    : null;
+  const completed = batch.items.filter((row) => row.state === "completed");
+  const selected =
+    same && completed.some((row) => row.id === selectedReport)
+      ? selectedReport
+      : completed[0]?.id;
+  options.replaceChildren(
+    ...completed.map((row) => new Option(row.symbol, row.id)),
+  );
+  element("comparison-choice").hidden = !completed.length;
+  table.replaceChildren();
+  for (const row of batch.items) {
+    const tr = table.insertRow();
+    const ready = row.state === "completed";
+    const label = ready
+      ? make("button", row.symbol, "result-link")
+      : make("span", row.symbol);
+    if (ready) {
+      label.type = "button";
+      label.value = row.id;
+      tr.classList.add("clickable");
+      tr.addEventListener("click", () => chooseResult(row.id));
+    }
+    const status = make("span", row.state, "run-state " + row.state);
+    if (row.error) status.append(make("small", row.error));
+    if (row.drawdown_stop_at)
+      status.append(make("small", "Drawdown stop", "stop-triggered"));
+    const p = row.performance;
+    rowValues(tr, [
+      [label],
+      [status],
+      [signed(row.net), tone(row.net)],
+      [percent(row.return), tone(row.return)],
+      [format(p?.sharpe)],
+      [percent(p?.annual_vol)],
+      [percent(row.drawdown)],
+      [percent(p?.worst_day)],
+      [percent(p?.best_day)],
+      [percent(p?.apy)],
+      [percent(p?.win_rate)],
+      [format(p?.profit_factor)],
+      [format(row.trade_count, 0)],
+    ]);
+    const settings = runSettings(row.options);
+    if (settings)
+      tr.cells[0].append(make("small", settings, "comparison-settings"));
+    if (ready && row.id === focused) label.focus({ preventScroll: true });
+  }
+  if (selected) chooseResult(selected);
+  else
+    clearReport(
+      batch.state === "running"
+        ? "Results will appear as each strategy finishes."
+        : "This comparison has no completed runs.",
+    );
+}
+
+function showStoredBacktest() {
+  const id = element("backtest-history").value;
+  if (comparing()) {
+    const batch = comparisons.find((item) => item.id === id);
+    if (batch) showComparison(batch);
+  } else if (id) loadReport(id);
+  else clearReport("Select a saved run or start a new backtest.");
+}
+
+async function refreshBacktests(preferred) {
+  if (!catalogReady) return;
+  clearTimeout(historyTimer);
+  const version = ++historyVersion;
+  const all = comparing();
+  const params = new URLSearchParams({
+    scenario: element("research-scenario").value,
+  });
+  if (!all) params.set("strategy", element("research-strategy").value);
   try {
-    const data = await request(`/api/backtest/${encodeURIComponent(id)}`);
-    if (
-      select.value === id &&
-      data.strategy === element("research-strategy").value
-    )
-      renderBacktest(data);
+    const rows = await request(
+      (all ? "/api/backtest/all?" : "/api/backtest?") + params,
+    );
+    if (version !== historyVersion) return;
+    const select = element("backtest-history");
+    const selected = preferred || select.value;
+    const options = rows.map((row) => {
+      const created =
+        stamp(row.created ? row.created / 1000 : row.end) + " UTC";
+      const label = all
+        ? [created, comparisonSummary(row)]
+        : [
+            row.symbol,
+            created,
+            signed(row.net, " USDT"),
+            describeOptions(row.options),
+          ];
+      return new Option(label.filter(Boolean).join(" · "), row.id);
+    });
+    if (!all || !rows.length)
+      options.unshift(
+        new Option(
+          all ? "No comparisons for this scenario" : "Select a completed run",
+          "",
+        ),
+      );
+    select.replaceChildren(...options);
+    if (rows.some((row) => row.id === selected)) select.value = selected;
+    select.disabled = !rows.length;
+    if (all) {
+      comparisons = rows;
+      if (rows.length) showStoredBacktest();
+      updateBacktestControls();
+    }
   } catch (error) {
-    element("research-status").textContent = error.message;
+    if (version === historyVersion)
+      element("research-status").textContent = error.message;
+  } finally {
+    if (
+      version === historyVersion &&
+      all &&
+      comparisons[0]?.state === "running"
+    )
+      historyTimer = setTimeout(refreshBacktests, 1200);
   }
 }
 
 async function runBacktest(event) {
   event.preventDefault();
-  const status = element("research-status");
-  backtestBusy = true;
-  status.classList.remove("error");
-  status.classList.remove("warning");
-  status.textContent = "Loading local history and replaying the scenario…";
-  element("research-results").hidden = true;
-  element("backtest-history").disabled = true;
+  const all = comparing();
   const params = new URLSearchParams({
-    strategy: element("research-strategy").value,
     scenario: element("research-scenario").value,
   });
-  try {
+  const requestOptions = { method: "POST" };
+  if (all) {
+    requestOptions.headers = { "Content-Type": "application/json" };
+    requestOptions.body = JSON.stringify(comparisonParameters.values());
+  } else {
+    params.set("strategy", element("research-strategy").value);
     for (const [name, value] of new FormData(element("backtest-form")))
       if (name.startsWith("option.")) params.append(name, value);
-    updateBacktestControls();
-    const result = await request(`/api/backtest?${params}`, { method: "POST" });
-    renderBacktest(result);
-    await refreshBacktests();
-    element("backtest-history").value = result.id;
+  }
+  backtestBusy = true;
+  ++historyVersion;
+  clearTimeout(historyTimer);
+  updateBacktestControls();
+  clearReport("Loading local history and replaying the scenario…");
+  element("backtest-history").disabled = true;
+  try {
+    const result = await request(
+      (all ? "/api/backtest/all?" : "/api/backtest?") + params,
+      requestOptions,
+    );
+    if (all) {
+      comparisons.unshift(result);
+      showComparison(result);
+    } else {
+      selectedReport = result.id;
+      renderBacktest(result);
+    }
+    await refreshBacktests(result.id);
   } catch (error) {
-    status.textContent = error.message;
-    status.classList.add("error");
-    element("research-results").hidden = true;
+    clearReport(error.message);
+    element("research-status").classList.add("error");
   } finally {
     backtestBusy = false;
     updateBacktestControls();
-    element("backtest-history").disabled = false;
+    const history = element("backtest-history");
+    history.disabled = !Array.from(history.options).some(
+      (option) => option.value,
+    );
+  }
+}
+
+function selectMarket() {
+  const product = element("node-product").value;
+  const underlying = { options: "BTC_USDT", stock_options: "AAPL" }[product];
+  element("node-underlying-label").hidden = !underlying;
+  element("node-underlying").value = underlying || "";
+  element("node-symbol").placeholder =
+    product === "futures"
+      ? "All configured perpetuals"
+      : "Enter or find a symbol";
+  element("node-symbol").value = "";
+  element("node-symbols").replaceChildren();
+  element("node-message").textContent = "";
+}
+
+async function findSymbols(event) {
+  event.preventDefault();
+  const params = new URLSearchParams({
+    product: element("node-product").value,
+  });
+  const underlying = element("node-underlying").value.trim();
+  if (underlying) params.set("underlying", underlying);
+  const message = element("node-message");
+  const input = element("node-symbol");
+  nodeBusy = true;
+  renderNode();
+  message.textContent = "Loading Gate instruments…";
+  element("node-symbols").replaceChildren();
+  try {
+    const { symbols } = await request(`/api/instruments?${params}`);
+    element("node-symbols").replaceChildren(
+      ...symbols.map((symbol) => new Option(symbol, symbol)),
+    );
+    input.value = "";
+    message.textContent = symbols.length
+      ? `${symbols.length} ${symbols.length === 1 ? "symbol" : "symbols"} found. Type or choose a Gate symbol.`
+      : "No matching instruments.";
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    nodeBusy = false;
+    renderNode();
+    input.focus();
   }
 }
 
@@ -526,7 +977,15 @@ async function controlNode(action) {
   renderNode();
   const message = element("node-message");
   try {
-    const node = await request(`/api/node/${action}`, { method: "POST" });
+    const params = new URLSearchParams();
+    if (action === "start") {
+      params.set("product", element("node-product").value);
+      const symbol = element("node-symbol").value.trim();
+      if (symbol) params.set("symbol", symbol);
+    }
+    const node = await request(`/api/node/${action}?${params}`, {
+      method: "POST",
+    });
     message.textContent =
       action === "start"
         ? "Starting the market-data worker."
@@ -735,7 +1194,7 @@ async function loadShadowRuns() {
 }
 
 function shadowEventSummary(kind, payload, samples) {
-  if (kind === "configuration")
+  if (kind === "configuration" || kind === "resumed")
     return describeOptions(payload.options) || "Default settings";
   if (kind === "equity") {
     if (payload.equity == null) return "Equity unavailable";
@@ -832,17 +1291,25 @@ function renderShadow() {
   const runs = state.snapshot?.shadows;
   const live = runs?.[strategy.value];
   const active = shadowActive(live);
+  const resume =
+    !active &&
+    chosen &&
+    state.shadowRuns[0]?.id === chosen &&
+    state.shadowRuns[0].state === "interrupted";
   const locked = shadowBusy || Boolean(active);
   const fields = element("shadow-parameters");
-  fields.hidden = Boolean(active) || !fields.elements.length;
-  element("shadow-start").hidden = Boolean(active);
+  fields.hidden = Boolean(active || resume) || !fields.elements.length;
+  element("shadow-start").hidden = Boolean(active || resume);
+  element("shadow-resume").hidden = !resume;
+  element("shadow-resume").disabled = locked || !catalogReady;
+  element("shadow-runs").disabled = shadowBusy;
   element("shadow-stop").hidden = !active;
   element("shadow-stop").textContent = active ? "Stop shadow" : "Stop";
   strategy.disabled = shadowBusy;
   element("shadow-start").disabled = locked || !strategy.value || !catalogReady;
   element("shadow-stop").disabled =
     shadowBusy || !active || Boolean(chosen && chosen !== live?.id);
-  fields.disabled = locked;
+  fields.disabled = locked || Boolean(resume);
   if (active && live.options) {
     for (const input of fields.elements) {
       const key = input.name.slice("option.".length);
@@ -955,6 +1422,7 @@ function renderShadow() {
 async function controlShadow(action) {
   const strategy = element("shadow-strategy").value;
   const params = new URLSearchParams({ strategy });
+  if (action === "resume") params.set("run_id", element("shadow-runs").value);
   if (action === "start") {
     for (const [name, value] of new FormData(element("shadow-form"))) {
       if (name.startsWith("option.")) params.append(name, value);
@@ -964,8 +1432,11 @@ async function controlShadow(action) {
   shadowBusy = true;
   renderShadow();
   const status = element("shadow-status");
-  status.textContent =
-    action === "start" ? "Starting shadow…" : "Stopping shadow…";
+  status.textContent = {
+    start: "Starting shadow…",
+    resume: "Restoring the recorded account and settings…",
+    stop: "Stopping shadow…",
+  }[action];
   try {
     const run = await request(`/api/shadow/control/${action}?${params}`, {
       method: "POST",
@@ -1009,17 +1480,22 @@ element("stop-backtest").addEventListener("click", async () => {
   element("stop-backtest").disabled = true;
   try {
     const result = await request("/api/backtest/stop", { method: "POST" });
-    if (result.state === "stopped")
+    if (comparing()) await refreshBacktests();
+    else if (result.state === "stopped")
       element("research-status").textContent = "Backtest stopped.";
   } catch (error) {
     element("research-status").textContent = error.message;
   }
 });
 element("backtest-history").addEventListener("change", showStoredBacktest);
+element("comparison-strategy").addEventListener("change", (event) =>
+  chooseResult(event.target.value),
+);
 element("shadow-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  controlShadow("start");
+  if (!element("shadow-start").hidden) controlShadow("start");
 });
+element("shadow-resume").addEventListener("click", () => controlShadow("resume"));
 element("shadow-stop").addEventListener("click", () => controlShadow("stop"));
 element("shadow-runs").addEventListener("change", () => {
   shadowError = "";
@@ -1035,7 +1511,17 @@ element("shadow-strategy").addEventListener("change", () => {
   loadShadowRuns();
 });
 function updateScenario() {
-  const choice = element("research-scenario").selectedOptions[0];
+  const strategy = element("research-strategy");
+  const scenarios = element("research-scenario");
+  const native = comparing()
+    ? !strategy.querySelector('option[data-version="1"]:enabled')
+    : strategy.selectedOptions[0]?.dataset.version === "2";
+  for (const option of scenarios.querySelectorAll("[data-native-only]")) {
+    option.hidden = option.disabled = !native;
+  }
+  if (!scenarios.selectedOptions.length || scenarios.selectedOptions[0].disabled)
+    scenarios.value = scenarios.querySelector("option:enabled").value;
+  const choice = scenarios.selectedOptions[0];
   element("research-window").textContent =
     stamp(choice.dataset.start) +
     " – " +
@@ -1045,35 +1531,65 @@ function updateScenario() {
 function updateBacktestControls() {
   const strategy = element("research-strategy");
   const worker = state.snapshot?.backtest_worker;
-  const active = ["starting", "running", "stopping"].includes(worker?.state);
-  strategy.disabled = backtestBusy;
-  element("research-scenario").disabled = backtestBusy;
-  element("research-parameters").disabled = backtestBusy;
-  element("run-backtest").disabled =
-    !strategy.value || !catalogReady || backtestBusy || active;
+  const runningBatch = comparisons[0]?.state === "running";
+  const active =
+    ["starting", "running", "stopping"].includes(worker?.state) || runningBatch;
+  const locked = backtestBusy || runningBatch || Boolean(worker?.batch_id);
+  strategy.disabled = locked || !backtestCount;
+  element("research-scenario").disabled = locked;
+  element("research-parameters").disabled = locked;
+  const run = element("run-backtest");
+  run.disabled =
+    !backtestCount ||
+    strategy.selectedOptions[0]?.disabled ||
+    !catalogReady ||
+    backtestBusy ||
+    active;
+  run.textContent = comparing()
+    ? backtestCount
+      ? "Run all " + backtestCount
+      : "Run all"
+    : "Run backtest";
   element("stop-backtest").disabled =
     !active ||
-    worker.strategy !== strategy.value ||
-    worker.state === "stopping";
+    worker?.state === "stopping" ||
+    (!runningBatch && !worker?.batch_id && worker?.strategy !== strategy.value);
+}
+
+function resetBacktests() {
+  displayedBatch = null;
+  comparisons = [];
+  element("comparison").hidden = true;
+  element("backtest-history").replaceChildren();
+  const all = comparing();
+  element("history-title").textContent = all
+    ? "Strategy comparison"
+    : "Completed runs";
+  element("history-label").textContent = all
+    ? "Saved comparisons"
+    : "Saved backtests";
+  element("comparison-progress").textContent = all
+    ? "Shared settings apply to compatible strategies. Individual settings take priority."
+    : "Results for this strategy and scenario.";
+  clearReport(
+    !backtestCount
+      ? "Import or validate a strategy with backtest support in Strategies."
+      : all
+        ? "Run all strategies to compare results, then select one for details."
+        : "Choose the settings and scenario for this backtest.",
+  );
+  updateBacktestControls();
+  if (state.view === "research") refreshBacktests();
 }
 element("research-strategy").addEventListener("change", () => {
-  state.result = null;
-  element("research-results").hidden = true;
-  element("backtest-history").value = "";
-  const strategy = element("research-strategy");
-  const status = element("research-status");
-  status.classList.remove("error", "warning");
-  status.textContent =
-    strategy.options.length === 1
-      ? "Import a strategy with backtest support in Strategies."
-      : strategy.value
-        ? "Choose the settings and scenario for this backtest."
-        : "Choose a strategy to configure a backtest.";
+  updateScenario();
   buildParameters("research");
-  updateBacktestControls();
-  refreshBacktests();
+  resetBacktests();
 });
-element("research-scenario").addEventListener("change", updateScenario);
+element("research-scenario").addEventListener("change", () => {
+  updateScenario();
+  resetBacktests();
+});
 element("more-trades").addEventListener("click", showMoreTrades);
 updateScenario();
 element("download-backtest").addEventListener("click", () => {
@@ -1090,6 +1606,12 @@ element("download-backtest").addEventListener("click", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+element("node-product").addEventListener("change", selectMarket);
+element("node-underlying").addEventListener("input", () => {
+  element("node-symbol").value = "";
+  element("node-symbols").replaceChildren();
+});
+element("node-market").addEventListener("submit", findSymbols);
 element("node-start").addEventListener("click", () => controlNode("start"));
 element("node-stop").addEventListener("click", () => controlNode("stop"));
 element("test-node-start").addEventListener("click", () =>
@@ -1127,36 +1649,222 @@ function describeOptions(options) {
     .join(", ");
 }
 
+function parameterField(parent, name, spec, optional = false) {
+  const label = make("label", spec.label);
+  const choices = spec.kind === "boolean" ? ["true", "false"] : spec.choices;
+  const input = make(choices.length ? "select" : "input");
+  if (choices.length) {
+    if (optional) input.add(new Option("Strategy default", ""));
+    for (const choice of choices) input.add(new Option(choice, choice));
+  } else if (spec.kind === "integer" || spec.kind === "decimal") {
+    input.type = "number";
+    input.step = spec.step ?? (spec.kind === "integer" ? "1" : "any");
+    if (spec.minimum != null) input.min = spec.minimum;
+    if (spec.maximum != null) input.max = spec.maximum;
+    const domain = [
+      spec.minimum == null ? "" : "Min " + spec.minimum,
+      spec.maximum == null ? "" : "Max " + spec.maximum,
+      spec.step == null ? "" : "Step " + spec.step,
+    ].filter(Boolean);
+    if (domain.length) label.append(make("small", domain.join(" · ")));
+  } else input.maxLength = 256;
+  input.name = name;
+  input.required = !optional;
+  if (!optional) input.value = spec.default;
+  label.append(input);
+  parent.append(label);
+  return input;
+}
+
+function parameterFallback(input, text) {
+  if (input.options) input.options[0].text = text;
+  else input.placeholder = text;
+}
+
+function buildComparisonParameters() {
+  const container = make("div", null, "comparison-parameters");
+  const main = make("div", null, "parameter-grid");
+  const more = make("details");
+  const extra = make("div", null, "parameter-grid");
+  more.append(make("summary", "More shared settings"), extra);
+  const individual = make("details");
+  const summary = make("summary");
+  individual.append(
+    summary,
+    make("p", "Blank fields use the shared value or the strategy’s default."),
+  );
+  const hint = make("p");
+  hint.setAttribute("role", "status");
+  const primary = [
+    "max_drawdown_pct",
+    "decision_interval",
+    "capital_usdt",
+    "switch_cost_bp",
+  ];
+  const groups = new Map();
+  const variants = [];
+
+  for (const pkg of state.packages) {
+    if (!pkg.loaded || !pkg.validated || !pkg.backtest) continue;
+    const specs = pkg.backtest_parameters || pkg.parameters;
+    for (const [id, name] of Object.entries(pkg.variants)) {
+      const row = make("details", null, "variant-parameters");
+      const heading = make("summary", name);
+      const note = make("span");
+      const inputs = make("div", null, "parameter-grid");
+      heading.append(note);
+      row.append(heading, inputs);
+      const controls = [];
+      for (const [key, spec] of Object.entries(specs)) {
+        // A budget per strategy and a weight per contract can use the same key.
+        // Share only equivalent fields, retaining each variant's valid interval list.
+        const label =
+          key === "switch_cost_bp" ? "One-way cost (bp)" : spec.label;
+        const groupKey = JSON.stringify([
+          key,
+          label,
+          spec.kind,
+          spec.minimum,
+          spec.maximum,
+          spec.step,
+          key === "decision_interval" ? null : spec.choices,
+        ]);
+        if (!groups.has(groupKey))
+          groups.set(groupKey, { key, spec: { ...spec, label }, members: [] });
+        const group = groups.get(groupKey);
+        const input = parameterField(
+          inputs,
+          "override." + id + "." + key,
+          spec,
+          true,
+        );
+        controls.push({ key, spec, group, input });
+        group.members.push(spec);
+      }
+      if (controls.length) individual.append(row);
+      variants.push({ id, controls, note });
+    }
+  }
+
+  const ordered = [...groups.values()].sort(
+    (a, b) =>
+      (primary.includes(a.key) ? primary.indexOf(a.key) : primary.length) -
+      (primary.includes(b.key) ? primary.indexOf(b.key) : primary.length),
+  );
+  for (const group of ordered) {
+    const { key, spec, members } = group;
+    const common = primary.includes(key);
+    if (!common && members.length === 1 && variants.length > 1) continue;
+    if (members.length < variants.length)
+      spec.label += " · " + members.length + "/" + variants.length;
+    if (key === "decision_interval")
+      spec.choices = [...new Set(members.flatMap((m) => m.choices))];
+    const input = parameterField(
+      common ? main : extra,
+      "option." + key,
+      spec,
+      true,
+    );
+    group.input = input;
+    const defaults = new Set(members.map((m) => m.default));
+    parameterFallback(
+      input,
+      defaults.size > 1 ? "Strategy defaults" : "Default · " + spec.default,
+    );
+    if (key === "decision_interval" && input.options) {
+      for (const option of input.options) {
+        if (!option.value) continue;
+        const count = members.filter((m) =>
+          m.choices.includes(option.value),
+        ).length;
+        option.text = option.value + " · " + count + "/" + variants.length;
+      }
+    }
+  }
+
+  function values() {
+    const options = Object.create(null);
+    let custom = 0,
+      unsupported = 0;
+    for (const { id, controls, note } of variants) {
+      const resolved = Object.create(null);
+      let edited = false;
+      for (const { key, spec, group, input } of controls) {
+        let shared = group.input?.value;
+        if (shared && spec.choices.length && !spec.choices.includes(shared)) {
+          if (!input.value) unsupported++;
+          shared = "";
+        }
+        const inherited = shared || spec.default;
+        parameterFallback(input, "Use " + inherited);
+        resolved[key] = input.value || inherited;
+        if (input.value) edited = true;
+      }
+      options[id] = resolved;
+      if (edited) custom++;
+      note.textContent = [runSettings(resolved), edited ? "Customized" : ""]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    summary.textContent =
+      "Individual strategy settings" +
+      (custom ? " · " + custom + " customized" : "");
+    hint.textContent = unsupported
+      ? unsupported +
+        (unsupported === 1 ? " strategy keeps its" : " strategies keep their") +
+        " default interval. Review individual settings below."
+      : "Leave fields blank to keep each strategy’s defaults.";
+    return options;
+  }
+  const reset = actionButton("Reset settings", () => {
+    for (const input of container.querySelectorAll("input,select"))
+      input.value = "";
+    values();
+  });
+  const footer = make("div", null, "parameter-footer");
+  footer.append(hint, reset);
+  if (groups.size) {
+    container.append(main, footer);
+    if (extra.childElementCount) container.append(more);
+    container.append(individual);
+    container.addEventListener("input", values);
+    container.addEventListener(
+      "invalid",
+      (event) => {
+        for (
+          let parent = event.target.parentNode;
+          parent !== container;
+          parent = parent.parentNode
+        )
+          if (parent.tagName === "DETAILS") parent.open = true;
+      },
+      true,
+    );
+    values();
+  }
+  return { container, values };
+}
+
 function buildParameters(view) {
   const strategy = element(view + "-strategy").value;
-  const owner = state.packages.find(
-    (p) => p.loaded && Object.hasOwn(p.variants, strategy),
-  );
   const fields = element(view + "-parameters");
-  fields.replaceChildren(make("legend", "Parameters"));
-  for (const [key, spec] of Object.entries(owner?.parameters || {})) {
-    const label = make("label", spec.label);
-    const choices = spec.kind === "boolean" ? ["true", "false"] : spec.choices;
-    const input = make(choices.length ? "select" : "input");
-    if (choices.length) {
-      for (const choice of choices) input.add(new Option(choice, choice));
-    } else if (spec.kind === "integer" || spec.kind === "decimal") {
-      input.type = "number";
-      input.step = spec.step ?? (spec.kind === "integer" ? "1" : "any");
-      if (spec.minimum != null) input.min = spec.minimum;
-      if (spec.maximum != null) input.max = spec.maximum;
-      const domain = [
-        spec.minimum == null ? "" : "Min " + spec.minimum,
-        spec.maximum == null ? "" : "Max " + spec.maximum,
-        spec.step == null ? "" : "Step " + spec.step,
-      ].filter(Boolean);
-      if (domain.length) label.append(make("small", domain.join(" · ")));
-    } else input.maxLength = 256;
-    input.name = "option." + key;
-    input.value = spec.default;
-    input.required = true;
-    label.append(input);
-    fields.append(label);
+  const all = view === "research" && comparing();
+  fields.replaceChildren(
+    make("legend", all ? "Shared settings" : "Parameters"),
+  );
+  if (all) {
+    comparisonParameters ??= buildComparisonParameters();
+    fields.append(comparisonParameters.container);
+  } else {
+    const owner = state.packages.find(
+      (p) => p.loaded && Object.hasOwn(p.variants, strategy),
+    );
+    const specs =
+      (view === "research" && owner?.backtest_parameters) ||
+      owner?.parameters ||
+      {};
+    for (const [key, spec] of Object.entries(specs))
+      parameterField(fields, "option." + key, spec);
   }
   fields.hidden = !fields.elements.length;
 }
@@ -1189,12 +1897,18 @@ function updateUploadActions() {
         (key) =>
           key &&
           (shadowActive(state.snapshot?.shadows?.[key]) ||
-            state.snapshot?.backtest_worker?.strategy === key),
+            state.snapshot?.backtest_worker?.strategy === key ||
+            state.snapshot?.backtest_worker?.queued?.includes(key)),
       );
     entry.querySelector(".upload-busy").hidden = !busy;
     for (const button of entry.querySelectorAll(".edit-upload"))
       button.disabled = managingPackage || busy;
   }
+}
+
+function strategyModes(item) {
+  if (!item.shadow) return "Backtest only";
+  return item.backtest ? "Backtest · Shadow" : "Shadow only";
 }
 
 function renderLibrary() {
@@ -1284,22 +1998,18 @@ function renderLibrary() {
           links.append(
             actionButton("Backtest", () => openVariant("research", key)),
           );
-        const shadow = actionButton(
-          shadowActive(state.snapshot?.shadows?.[key]) ? "View run" : "Shadow",
-          () => openVariant("shadow", key),
-          true,
-        );
-        shadow.dataset.shadow = key;
-        links.append(shadow);
+        if (item.shadow) {
+          const shadow = actionButton(
+            shadowActive(state.snapshot?.shadows?.[key]) ? "View run" : "Shadow",
+            () => openVariant("shadow", key),
+            true,
+          );
+          shadow.dataset.shadow = key;
+          links.append(shadow);
+        }
         row.append(links);
       } else {
-        row.append(
-          make(
-            "span",
-            item.backtest ? "Backtest · Shadow" : "Shadow only",
-            "tag",
-          ),
-        );
+        row.append(make("span", strategyModes(item), "tag"));
       }
       entry.append(row);
     }
@@ -1371,10 +2081,7 @@ async function managePackage(id, action, file = null) {
     }
     renderLibrary();
     const item = state.packages.find((p) => p.id === id);
-    status.textContent =
-      item.name +
-      " passed validation. " +
-      (item.backtest ? "Backtest and shadow supported." : "Shadow only.");
+    status.textContent = item.name + " passed validation. " + strategyModes(item) + ".";
   } catch (error) {
     status.classList.add("down");
     status.textContent = error.message;
@@ -1488,6 +2195,20 @@ async function listStrategyPackages() {
   try {
     state.packages = await request("/api/strategies");
     catalogReady = true;
+    const strategy = element("research-strategy");
+    let count = 0;
+    for (const option of strategy.querySelectorAll("option[data-package]")) {
+      const item = state.packages.find((p) => p.id === option.dataset.package);
+      option.disabled = !item?.loaded || !item.validated || !item.backtest;
+      if (!option.disabled) count++;
+    }
+    backtestCount = count;
+    strategy.options[0].text = "All strategies (" + count + ")";
+    const worker = state.snapshot?.backtest_worker;
+    if (worker?.batch_id) {
+      element("research-scenario").value = worker.scenario;
+      updateScenario();
+    }
     renderLibrary();
     status.textContent = sessionStorage.getItem("strategy-message") || "";
     sessionStorage.removeItem("strategy-message");

@@ -91,15 +91,27 @@ def run_catalog(path: Path, symbol: str, slippage: Decimal) -> dict:
     }
 
 
-def _archive(request, root, data, step, slippage, warmup=3 * DAY):
-    first = first_open(request.start, step)
-    expected = range(first - warmup, request.end, step)
+def check_bars(data, start, end, step, warmup):
+    """Require a complete frame and a flat price for every no-trade bar."""
+    expected = range(first_open(start, step) - warmup, end, step)
     for symbol, (_, bars, _) in data.items():
-        if len(bars) != len(expected) or any(
-            t not in bars or bars[t].volume is None or bars[t].volume <= 0
-            for t in expected
-        ):
+        if len(bars) != len(expected):
             raise ValueError(f"Missing or zero-volume candles for {symbol}")
+        previous = None
+        for t in expected:
+            bar = bars.get(t)
+            if bar is None or bar.volume is None or bar.volume < 0:
+                raise ValueError(f"Missing or invalid candle for {symbol} at {t}")
+            if not bar.volume and (
+                not bar.low == bar.open == bar.high == bar.close
+                or (previous is not None and previous != bar.close)
+            ):
+                raise ValueError(f"Invalid flat candle for {symbol} at {t}")
+            previous = bar.close
+
+
+def _archive(request, root, data, step, slippage, warmup=3 * DAY):
+    check_bars(data, request.start, request.end, step, warmup)
     inputs, manifest = portfolio_inputs(data)
     digest = write_catalog(
         root,

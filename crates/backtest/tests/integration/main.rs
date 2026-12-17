@@ -27,6 +27,8 @@ mod netting_fill_void;
 mod option_chain_backtest;
 mod option_chain_data_client;
 mod spread_execution;
+#[path = "../common/logging.rs"]
+mod test_logging;
 
 #[cfg(feature = "streaming")]
 mod backtest_node_workload;

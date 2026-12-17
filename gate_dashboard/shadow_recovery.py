@@ -11,6 +11,7 @@ from decimal import Decimal
 from numbers import Integral
 from typing import TYPE_CHECKING
 
+from .pair_inputs import PAIR_STRATEGIES
 from .shadow import STOPPING, Fill, ShadowStore, dumps
 
 if TYPE_CHECKING:
@@ -29,6 +30,8 @@ def _kind(run: PaperSession) -> str | None:
             return "allocation"
         case "PaperSession", "_Book" if run.strategy.startswith("bg"):
             return "basket"
+        case "PaperSession", "_Book" if run.strategy in PAIR_STRATEGIES:
+            return "btc_eth"
         case "PaperRun", "PaperBook":
             return "pairs"
     # Stateless sessions can be recreated without copying arbitrary object attributes.
@@ -96,14 +99,27 @@ def _save(run: PaperSession, kind: str) -> dict:
     state = {
         "equity": book.equity,
         "fees": book.fees,
-        "held": book.held,
         "fills": book.fills,
-        "pnl": book.pnl,
     }
     if hasattr(book, "risk"):
         state.update(
             peak=book.risk.peak, worst=book.risk.worst, hit_at=book.risk.hit_at
         )
+    if kind == "btc_eth":
+        return {
+            **state,
+            "day": run.day,
+            "pending": run.pending,
+            "qty": book.qty,
+            "prices": book.prices,
+            "entry": book.entry,
+            "trades": book.trades,
+            "volume": book.volume,
+            "funding": book.funding,
+            "postings": book.postings,
+        }
+
+    state.update(held=book.held, pnl=book.pnl)
     if kind == "allocation":
         state.update(next_open=run.next_open.isoformat(), resets=book.resets)
     else:
@@ -122,6 +138,57 @@ def _save(run: PaperSession, kind: str) -> dict:
 
 def _amounts(values: dict) -> dict:
     return {symbol: Decimal(amount) for symbol, amount in values.items()}
+
+
+def _restore_btc_eth(run: PaperSession, state: dict) -> None:
+    day = state["day"]
+    if type(day) is not int or day <= 0 or day % 86400:
+        raise ValueError("Invalid BTC/ETH settlement date")
+
+    # A locked exit ({}) must not trigger another signal read after a restart.
+    pending = state["pending"]
+    target = _amounts(pending) if pending is not None else None
+    qty = _amounts(state["qty"])
+    prices = _amounts(state["prices"])
+    symbols = {"BTCUSDT", "ETHUSDT"}
+    for legs in (qty, target):
+        if legs and (
+            legs.keys() != symbols
+            or not all(q.is_finite() and q != 0 for q in legs.values())
+            or (legs["BTCUSDT"] > 0) == (legs["ETHUSDT"] > 0)
+        ):
+            raise ValueError("Expected two opposite BTC/ETH legs")
+    if prices and (
+        prices.keys() != symbols
+        or not all(p.is_finite() and p > 0 for p in prices.values())
+    ):
+        raise ValueError("Invalid BTC/ETH settlement prices")
+    if bool(qty) != (state["entry"] is not None) or (qty and not prices):
+        raise ValueError("Inconsistent BTC/ETH entry state")
+
+    book = run.book
+    if state["entry"] is not None:
+        opened, initial, fees, funding, volume = state["entry"]
+        if type(opened) is not int or not 0 < opened < day or opened % 86400 != 300:
+            raise ValueError("Invalid BTC/ETH entry time")
+        book.entry = (
+            opened,
+            Decimal(initial),
+            Decimal(fees),
+            Decimal(funding),
+            Decimal(volume),
+        )
+    for row in state["trades"]:
+        for key in ("net", "fee", "funding", "volume"):
+            row[key] = Decimal(row[key])
+        book.trades.append(row)
+    book.equity = Decimal(state["equity"])
+    book.fees = Decimal(state["fees"])
+    book.volume = Decimal(state["volume"])
+    book.funding = Decimal(state["funding"])
+    book.postings = state["postings"]
+    book.prices, book.qty = prices, qty
+    run.day, run.pending = day, target
 
 
 def _restore(run: PaperSession, kind: str, state: dict) -> None:
@@ -160,7 +227,9 @@ def _restore(run: PaperSession, kind: str, state: dict) -> None:
         book.risk.peak = Decimal(state["peak"])
         book.risk.worst = Decimal(state["worst"])
     book.fills = state["fills"]
-    if kind == "allocation":
+    if kind == "btc_eth":
+        _restore_btc_eth(run, state)
+    elif kind == "allocation":
         run.next_open = type(run.next_open).fromisoformat(state["next_open"])
         book.resets = state["resets"]
         book.equity = Decimal(state["equity"])
@@ -310,6 +379,8 @@ def restore_account(
         or current["started"] != saved["started"]
     ):
         raise ValueError("Restored Shadow identity or status does not match")
+    if kind == "btc_eth" and current.get("last_exit") != saved.get("last_exit"):
+        raise ValueError("Restored BTC/ETH account disagrees with recorded exit")
     for key in (
         "positions",
         "net",

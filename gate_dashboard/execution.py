@@ -197,7 +197,10 @@ def market_data(
     *,
     warmup: int = 3 * DAY,
 ) -> MarketData:
-    """Load complete traded candles and scheduled settlements for a desk study."""
+    """Load a common, continuous window of prices and scheduled settlements."""
+    from .history import MarketHistory, MissingHistory, WindowChange
+    from .scenarios import SettlementTimeError
+
     history = request.history
     if history is None:
         raise ValueError("Missing market history")
@@ -205,13 +208,23 @@ def market_data(
     if interval is None or step > HOUR:
         raise ValueError("Use 5m, 15m or 1h bars with scheduled funding")
     _check_interval(step, warmup)
+    if isinstance(history, MarketHistory):
+        history.check_launch(symbols, request.start, step, warmup)
     first = first_open(request.start, step)
     warmup_start = first - warmup
     data = {}
-    for symbol in symbols:
-        contract = Contract.historical(history.contract(symbol))
-        bars = history.bars(symbol, interval, start=warmup_start)
-        data[symbol] = contract, bars, history.settlements(symbol, start=first)
+    try:
+        for symbol in symbols:
+            contract = Contract.historical(history.contract(symbol))
+            bars = history.bars(symbol, interval, start=warmup_start)
+            data[symbol] = contract, bars, history.settlements(symbol, start=first)
+    except (MissingHistory, SettlementTimeError) as exc:
+        t = exc.t if isinstance(exc, MissingHistory) else exc.boundary
+        if t is None or t // step * step <= first:
+            raise
+        # Drop the entire incomplete bucket. A fresh study also realigns plans,
+        # terminal exits and both cost scenarios with the new exclusive end.
+        raise WindowChange(request.start, t // step * step, str(exc)) from exc
     return data
 
 
@@ -232,8 +245,19 @@ def replay_targets(
     acknowledge = getattr(signals, "acknowledge_entry", None)
     observe = getattr(signals, "observe_account", None)
 
+    held: set[str] = set()
+    pending: set[str] | None = None
+    quiet_frames = []
+
     def account_mark(t: int, equity: str, accepted: str | None) -> None:
-        observe(t, Decimal(equity), Decimal(accepted) if accepted is not None else None)
+        nonlocal held, pending
+        if accepted is not None and pending is not None:
+            held = pending
+        pending = None
+        if observe is not None:
+            observe(
+                t, Decimal(equity), Decimal(accepted) if accepted is not None else None
+            )
 
     decisions = []
     payments = {}
@@ -249,13 +273,27 @@ def replay_targets(
 
     def frame_at(t):
         frame = {s: bars[t] for s, (_, bars, _) in study.data.items() if t in bars}
+        # The venue treats a missing open as an atomic rebalance rejection.
+        # An idle contract elsewhere in the universe must not block the book.
+        exposed = held if pending is None else held | pending
+        blocked = pending is not None and any(
+            s in frame and frame[s].volume == 0 for s in exposed
+        )
+        if blocked and len(frame) == len(study.data):
+            quiet_frames.append(t)
+        # The first closing quote initializes the venue's cash account, including
+        # studies with no eligible signal at the first open.
+        marked = sorted(exposed) if exposed else list(frame)[:1]
         return (
             frame,
-            {s: format(bar.open, "f") for s, bar in frame.items()},
-            {s: format(bar.close, "f") for s, bar in frame.items()},
+            {} if blocked else {s: format(bar.open, "f") for s, bar in frame.items()},
+            # Both the old and the proposed book may need a closing mark, depending
+            # on venue acceptance. Other contracts only need the decision frame.
+            {s: format(frame[s].close, "f") for s in marked if s in frame},
         )
 
     def decide(t, frame, active, enabled, entered):
+        nonlocal pending
         if entered and acknowledge is not None:
             acknowledge(t - study.step)
         action = signals.close(t, frame, active=active, enabled=enabled)
@@ -265,6 +303,7 @@ def replay_targets(
         values = _targets(action.weights if weighted else action.notionals)
         if not values.keys() <= study.data.keys():
             raise ValueError("Unknown contract in portfolio targets")
+        pending = set(values)
         decisions.append(
             {
                 "t": t,
@@ -291,12 +330,20 @@ def replay_targets(
                 decide,
                 payments,
                 None if limit is None else format(limit, "f"),
-                account_mark if observe is not None else None,
+                account_mark,
             )
         )
     finally:
         account.dispose()
     result["curve"][0]["t"] = start
+    if quiet_frames:
+        result["missing_frames"] -= len(quiet_frames)
+        # The venue cancels any decision at the stopping close after decide()
+        # returns. Its next frame has no pending order to reject.
+        stop = min(result.get("drawdown_stop_at", end), result.get("depleted_at", end))
+        rejected = sum(t < stop for t in quiet_frames)
+        if rejected:
+            result["quiet_skips"] = rejected
     return {
         **result,
         "first_eligible_open": first,

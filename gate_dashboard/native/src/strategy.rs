@@ -253,6 +253,7 @@ impl DataActor for Pullback {
             if let Some((side, close, decision)) = entry
                 && now > decision * NS
                 && now < (decision + STEP) * NS
+                && now + 1 < self.end * NS
             {
                 self.enter(quote, side, close)?;
             }

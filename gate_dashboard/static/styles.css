@@ -1033,7 +1033,10 @@ pre {
 }
 #strategy-validation {
   color: var(--muted);
-  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+#strategy-validation:not(:empty) {
+  margin-bottom: 16px;
 }
 dialog {
   width: min(490px, 94%);
@@ -1133,6 +1136,38 @@ dialog input {
 }
 #import-status:not(:empty) {
   margin-top: 12px;
+}
+#upload-files {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  max-height: min(30vh, 260px);
+  overflow-y: auto;
+  color: var(--muted);
+}
+#upload-files li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+#upload-files code {
+  color: var(--text);
+  font-size: 12px;
+  flex: 1 0 40%;
+}
+#upload-files span {
+  text-align: right;
+}
+#strategy-upload-form[hidden] ~ #upload-files {
+  max-height: min(50vh, 440px);
+}
+#finish-upload {
+  width: 100%;
+  margin-top: 16px;
 }
 #strategy-import-form {
   border-top: 1px solid var(--line);

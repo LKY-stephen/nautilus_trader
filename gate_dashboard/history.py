@@ -5,12 +5,13 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import httpx
 
-from .execution import HOUR, STEP, Contract, MarketBar
+from .execution import HOUR, STEP, Contract, MarketBar, first_open
 from .gate import (
     FUNDING_CLOCK_SKEW,
     INTERVALS,
@@ -29,11 +30,35 @@ from .scenarios import (
 )
 
 
+class MissingHistory(ValueError):
+    """An unresolved observation in an otherwise usable local archive."""
+
+    def __init__(self, symbol: str, kind: str, t: int | None) -> None:
+        self.t = t
+        message = f"Missing stored Gate {kind} for {symbol}"
+        if t is not None:
+            message += f" at {datetime.fromtimestamp(t, UTC):%Y-%m-%d %H:%M} UTC"
+        super().__init__(
+            f"{message}. Restore the local data or choose a covered window."
+        )
+
+
+class WindowChange(ValueError):
+    """Rebuild the study and the account over a smaller, fully covered window."""
+
+    def __init__(self, start: int, end: int, reason: str) -> None:
+        super().__init__(reason)
+        self.start = start
+        self.end = end
+
+
 def _gaps(
     times: Iterable[int], start: int, end: int, step: int
 ) -> Iterator[tuple[int, int]]:
     cursor = start
     for t in times:
+        if t < cursor or (t - cursor) % step:
+            raise GateError(f"Unexpected stored timestamp at {t}")
         if cursor < t:
             yield cursor, t
         cursor = t + step
@@ -44,9 +69,9 @@ def _gaps(
 
 @contextmanager
 def open_history(
-    path: Path, archive: Path, start: int, end: int
+    path: Path, archive: Path, start: int, end: int, *, local_only: bool = False
 ) -> Iterator["MarketHistory"]:
-    """Open one worker's local database and unsigned public client."""
+    """Open cached history with optional public backfill outside dashboard replays."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=15)) as db, asyncio.Runner() as runner:
         db.execute("PRAGMA journal_mode=WAL")
@@ -64,7 +89,15 @@ def open_history(
                 symbol TEXT NOT NULL, t INTEGER NOT NULL, rate TEXT, mark TEXT,
                 PRIMARY KEY(symbol, t)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS quiet_candles (
+                symbol TEXT NOT NULL, t INTEGER NOT NULL, source TEXT NOT NULL,
+                PRIMARY KEY(symbol, t)
+            ) WITHOUT ROWID;
         """)
+        if local_only:
+            yield MarketHistory(db, archive, start, end, runner, None)
+            return
+
         client = httpx.AsyncClient(timeout=12, follow_redirects=False)
         try:
             yield MarketHistory(db, archive, start, end, runner, GateRest(client))
@@ -82,7 +115,7 @@ class MarketHistory:
         start: int,
         end: int,
         runner: asyncio.Runner,
-        gate: GateRest,
+        gate: GateRest | None,
     ) -> None:
         self._db = db
         self._archive = archive
@@ -92,6 +125,57 @@ class MarketHistory:
         self._gate = gate
         self.requests = 0
         self.inserted = 0
+        self.flat_bars = 0
+        self._snapshot: dict[str, dict] | None = None
+
+    def _spec(self, symbol: str) -> dict | None:
+        if self._snapshot is None:
+            path = self._archive / "gate.json"
+            if not path.is_file():
+                return None
+            specs = json.loads(path.read_bytes(), parse_float=Decimal)
+            self._snapshot = {s["name"]: s for s in specs}
+        return self._snapshot.get(symbol)
+
+    def check_launch(
+        self, symbols: Iterable[str], start: int, step: int, warmup: int
+    ) -> None:
+        """Require a full warm-up after the last known contract launch."""
+        if self._gate is not None:
+            return
+        latest = first_open(start, step) - warmup
+        limiting = None
+        for symbol in symbols:
+            row = self._db.execute(
+                "SELECT spec FROM contracts WHERE symbol=?", (symbol,)
+            ).fetchone()
+            spec = json.loads(row[0]) if row else self._spec(symbol)
+            launch = (spec or {}).get("launch_time")
+            if launch and int(launch) > latest:
+                latest, limiting = int(launch), symbol
+        if limiting:
+            first = first_open(latest, step) + warmup
+            reason = f"{limiting} launched at {datetime.fromtimestamp(latest, UTC):%Y-%m-%d %H:%M:%S} UTC. Warm-up requires {warmup} seconds."
+            if first >= self._end:
+                raise ValueError(f"No complete window after launch. {reason}")
+            raise WindowChange(first, self._end, reason)
+
+    def restrict(self, start: int, end: int) -> None:
+        """Discard counts from a partial study while keeping its cached inputs."""
+        if not self._start <= start < end <= self._end or (start, end) == (
+            self._start,
+            self._end,
+        ):
+            raise ValueError("Expected a smaller covered backtest window")
+        self._start, self._end = start, end
+        self.flat_bars = 0
+
+    def _public_client(self, symbol: str, kind: str, t: int | None = None) -> GateRest:
+        if self._gate is None:
+            raise MissingHistory(symbol, kind, t)
+
+        self.requests += 1
+        return self._gate
 
     def _window(
         self,
@@ -120,16 +204,11 @@ class MarketHistory:
 
         if row:
             return json.loads(row[0])
-        path = self._archive / "gate.json"
-        spec = None
-
-        if path.is_file():
-            specs = json.loads(path.read_bytes(), parse_float=Decimal)
-            spec = next((s for s in specs if s["name"] == symbol), None)
+        spec = self._spec(symbol)
 
         if spec is None:
-            self.requests += 1
-            spec = self._runner.run(self._gate.contract(symbol))
+            gate = self._public_client(symbol, "contract specification")
+            spec = self._runner.run(gate.contract(symbol))
 
         if not isinstance(spec, dict) or spec.get("name") != symbol:
             raise GateError(f"Invalid contract for {symbol}")
@@ -151,8 +230,9 @@ class MarketHistory:
 
     def _missing(self, symbol: str, start: int, end: int) -> list[tuple[int, int]]:
         rows = self._db.execute(
-            "SELECT t FROM candles WHERE symbol=? AND t>=? AND t<? ORDER BY t",
-            (symbol, start, end),
+            "SELECT t FROM candles WHERE symbol=? AND t>=? AND t<? "
+            "UNION SELECT t FROM quiet_candles WHERE symbol=? AND t>=? AND t<? ORDER BY t",
+            (symbol, start, end) * 2,
         )
         return list(_gaps((t for (t,) in rows), start, end, FIVE_MINUTES))
 
@@ -175,14 +255,90 @@ class MarketHistory:
             ).rowcount
 
     def _fetch_bars(self, symbol: str, start: int, end: int) -> None:
-        self.requests += 1
-        rows = self._runner.run(self._gate.historical_candles(symbol, "5m", start, end))
+        gate = self._public_client(symbol, "5m candle", start)
+        rows = self._runner.run(gate.historical_candles(symbol, "5m", start, end))
         page = _candle_page(symbol, rows, start, end)
         self._save_bars(symbol, page.items())
         if len(page) != (end - start) // FIVE_MINUTES:
             raise GateError(
                 f"Incomplete candle history for {symbol} in [{start}, {end})"
             )
+
+    def _previous_close(self, symbol: str, start: int) -> Decimal | None:
+        # Never cross a hole or take a future trade as the seed for a quiet run.
+        spec = self._db.execute(
+            "SELECT spec FROM contracts WHERE symbol=?", (symbol,)
+        ).fetchone()
+        terms = json.loads(spec[0]) if spec else self._spec(symbol) or {}
+        launch = int(terms.get("launch_time") or 0)
+        t = start - FIVE_MINUTES
+        while t >= launch:
+            row = self._db.execute(
+                "SELECT close,volume FROM candles WHERE symbol=? AND t=?", (symbol, t)
+            ).fetchone()
+            if row is not None:
+                if Decimal(row[1]):
+                    return Decimal(row[0])
+            elif not self._db.execute(
+                "SELECT 1 FROM quiet_candles WHERE symbol=? AND t=?", (symbol, t)
+            ).fetchone():
+                left = max(launch, t + FIVE_MINUTES - 24 * HOUR)
+                self._save_bars(
+                    symbol,
+                    archived_candles(self._archive, symbol, left, t + FIVE_MINUTES),
+                )
+                if not self._db.execute(
+                    "SELECT 1 FROM candles WHERE symbol=? AND t=?", (symbol, t)
+                ).fetchone():
+                    return None
+                continue
+            t -= FIVE_MINUTES
+        return None
+
+    def _observations(
+        self, symbol: str, start: int, end: int
+    ) -> Iterator[tuple[int, MarketBar]]:
+        rows = self._db.execute(
+            "SELECT t,open,high,low,close,volume FROM candles "
+            "WHERE symbol=? AND t>=? AND t<? ORDER BY t",
+            (symbol, start, end),
+        )
+        quiet = {
+            t
+            for (t,) in self._db.execute(
+                "SELECT t FROM quiet_candles WHERE symbol=? AND t>=? AND t<?",
+                (symbol, start, end),
+            )
+        }
+        # A subsequently recovered real candle always wins over a quiet certificate.
+        row = next(rows, None)
+        previous = None
+        for t in range(start, end, FIVE_MINUTES):
+            bar = None
+            if row and row[0] == t:
+                bar = candle(symbol, *row)
+                row = next(rows, None)
+            elif t not in quiet:
+                raise MissingHistory(symbol, "5m candle", t)
+            if bar is None or bar.volume == 0:
+                if previous is None:
+                    previous = self._previous_close(symbol, t)
+                if previous is None:
+                    if self._gate is None:
+                        raise MissingHistory(symbol, "prior close", t)
+                    continue
+                bar = MarketBar(previous, previous, previous, previous, Decimal(0))
+                self.flat_bars += 1
+            previous = bar.close
+            yield t, bar
+
+    def _load_archive(self, symbol: str, start: int, end: int) -> list[tuple[int, int]]:
+        holes = self._missing(symbol, start, end)
+        if not holes:
+            return []
+        left, right = holes[0][0], holes[-1][1]
+        self._save_bars(symbol, archived_candles(self._archive, symbol, left, right))
+        return self._missing(symbol, left, right)
 
     def bars(
         self,
@@ -192,7 +348,7 @@ class MarketHistory:
         start: int | None = None,
         end: int | None = None,
     ) -> dict[int, MarketBar]:
-        """Return traded UTC bars by opening second, filling only missing five-minute slots."""
+        """Return contiguous UTC bars with prior-close prices for quiet intervals."""
         start, end = self._window(symbol, start, end)
 
         if interval not in INTERVALS:
@@ -203,29 +359,20 @@ class MarketHistory:
         if start >= end:
             return {}
 
-        gaps = self._missing(symbol, start, end)
-        if gaps:
-            for first, last in gaps:
-                self._save_bars(
-                    symbol, archived_candles(self._archive, symbol, first, last)
-                )
-            page = 2000 * FIVE_MINUTES
-            for first, last in self._missing(symbol, start, end):
-                for t in range(first, last, page):
-                    self._fetch_bars(symbol, t, min(t + page, last))
+        page = 2000 * FIVE_MINUTES
+        for first, last in self._load_archive(symbol, start, end):
+            for t in range(first, last, page):
+                self._fetch_bars(symbol, t, min(t + page, last))
 
-        rows = self._db.execute(
-            "SELECT t,open,high,low,close,volume FROM candles "
-            "WHERE symbol=? AND t>=? AND t<? ORDER BY t",
-            (symbol, start, end),
+        return aggregate(
+            self._observations(symbol, start, end), step, include_quiet=True
         )
-        return aggregate(((t, candle(symbol, t, *values)) for t, *values in rows), step)
 
     def _fetch_rates(
         self, symbol: str, start: int, end: int, rates: dict[int, Decimal]
     ) -> None:
-        self.requests += 1
-        page = self._runner.run(self._gate.funding(symbol, start, end))
+        gate = self._public_client(symbol, "funding history", start)
+        page = self._runner.run(gate.funding(symbol, start, end))
         for row in page:
             t, rate = row.get("t"), number(row.get("r"))
             if (
@@ -245,7 +392,7 @@ class MarketHistory:
         start: int,
         end: int,
         interval: int,
-    ) -> None:
+    ) -> dict[int, Decimal] | None:
         # A row with no rate represents a checked, non-settlement hour. A rate
         # without a mark is resumable if mark retrieval fails or the worker stops.
         rows = self._db.execute(
@@ -254,8 +401,15 @@ class MarketHistory:
         )
         gaps = list(_gaps((t for (t,) in rows), start, end, HOUR))
         if not gaps:
-            return
-        rates, marks = archived_funding(self._archive, symbol, start - interval, end)
+            return None
+        first_gap = gaps[0][0]
+        rates, marks = archived_funding(
+            self._archive,
+            symbol,
+            start,
+            end,
+            previous_boundary=first_gap - first_gap % interval,
+        )
 
         for left, right in gaps:
             # Keep pages below the 100-row funding limit even during hourly settlement
@@ -284,11 +438,12 @@ class MarketHistory:
                             for t in hours
                         ),
                     ).rowcount
+        return marks
 
     def _fetch_mark(self, symbol: str, t: int) -> Decimal:
-        self.requests += 1
+        gate = self._public_client(symbol, "funding mark", t)
         rows = self._runner.run(
-            self._gate.historical_candles(symbol, "15m", t - STEP, t, mark=True)
+            gate.historical_candles(symbol, "15m", t - STEP, t, mark=True)
         )
 
         if (
@@ -315,7 +470,7 @@ class MarketHistory:
         if first >= end:
             return {}
         interval = int(self.contract(symbol)["funding_interval"])
-        self._load_rates(symbol, first, end, interval)
+        marks = self._load_rates(symbol, first, end, interval)
         rows = self._db.execute(
             "SELECT t,rate,mark FROM settlements WHERE symbol=? AND t>=? AND t<? "
             "AND rate IS NOT NULL ORDER BY t",
@@ -325,7 +480,15 @@ class MarketHistory:
 
         for t, rate, mark in rows:
             if mark is None:
-                mark = self._fetch_mark(symbol, t)
+                # A previous run may have pinned the rate before the mark was archived
+                if marks is None:
+                    _, marks = archived_funding(self._archive, symbol, first, end)
+                mark = marks.get(t)
+                if mark is None:
+                    mark = self._fetch_mark(symbol, t)
+                elif mark <= 0:
+                    raise GateError(f"Invalid settlement mark for {symbol}")
+
                 with self._db:
                     self._db.execute(
                         "UPDATE settlements SET mark=? WHERE symbol=? AND t=? AND mark IS NULL",

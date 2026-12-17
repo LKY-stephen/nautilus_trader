@@ -185,6 +185,7 @@ class TestNativeProducts(unittest.TestCase):
                 GateDataConfig(product=product, symbols=(symbol,))
         for override in (
             {"is_call": True},
+            {"expiration_time": OPTION["expiration_time"] + 86400},
             {"multiplier": "NaN"},
             {"order_price_round": "0"},
         ):

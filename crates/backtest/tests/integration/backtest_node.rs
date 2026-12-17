@@ -16,9 +16,6 @@
 #![cfg(feature = "streaming")]
 
 //! Integration tests for `BacktestNode` streaming runs.
-//!
-//! Tests that arm shutdown-on-error use global logging state. Run with cargo-nextest for process
-//! isolation, or use --test-threads=1.
 
 use std::{
     any::Any,
@@ -1479,6 +1476,10 @@ mod serial_tests {
 
     #[rstest]
     fn test_run_streaming_error_log_triggers_shutdown(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        if crate::test_logging::run_in_isolated_process() {
+            return;
+        }
+
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
         let total = 50_usize;
         let (_temp_dir, catalog_path) =

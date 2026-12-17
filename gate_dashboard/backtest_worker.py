@@ -5,17 +5,34 @@ import json
 import sqlite3
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 
 from .allocation_replay import backtest_plugin
 from .basket_replay import replay_with_positions
 from .gate import GateError
-from .history import open_history
+from .history import WindowChange, open_history
 from .performance import performance
 from .performance import report as _report
 from .scenarios import END, MARKET, NATIVE_SCENARIOS, SCENARIOS
-from .strategy_imports import BacktestRequest, StrategyRegistry
+from .strategy_imports import BacktestRequest, StrategyPlugin, StrategyRegistry
 from .strategy_uploads import UploadStore
+from .target_export import replay_export
+
+
+def _replay(plugin: StrategyPlugin, request: BacktestRequest, catalogs: Path) -> dict:
+    if plugin.study is not None:
+        from .engine import targets
+
+        return targets(request, catalogs, plugin.study(request), plugin.source_id)
+    if plugin.native_strategy == "rsi_pullback":
+        from .engine import pullback
+
+        return pullback(request, catalogs)
+    raw = replay_export(plugin.backtest, request)
+    if raw is None:
+        raw = replay_with_positions(plugin.backtest, request)
+    return {**raw, "report_version": 1, "engine": "Version 1 plugin"}
 
 
 def _imported(args: argparse.Namespace) -> dict:
@@ -36,7 +53,7 @@ def _imported(args: argparse.Namespace) -> dict:
         raise ValueError("Strategy does not support this backtest")
     options = plugin.resolve_options(json.loads(args.options))
     label, start = windows[args.period]
-    with open_history(args.history_db, MARKET, start, END) as history:
+    with open_history(args.history_db, MARKET, start, END, local_only=True) as history:
         request = BacktestRequest(
             variant=args.strategy,
             scenario=args.period,
@@ -46,24 +63,38 @@ def _imported(args: argparse.Namespace) -> dict:
             data_root=MARKET,
             history=history,
         )
-        if plugin.study is not None:
-            from .engine import targets
-
-            raw = targets(
-                request,
-                args.history_db.parent / "catalogs",
-                plugin.study(request),
-                plugin.source_id,
-            )
-        elif plugin.native_strategy == "rsi_pullback":
-            from .engine import pullback
-
-            raw = pullback(request, args.history_db.parent / "catalogs")
-        else:
-            raw = replay_with_positions(plugin.backtest, request)
-            raw = {**raw, "report_version": 1, "engine": "Version 1 plugin"}
+        adjustments = []
+        while True:
+            try:
+                raw = _replay(plugin, request, args.history_db.parent / "catalogs")
+                break
+            except WindowChange as change:
+                history.restrict(change.start, change.end)
+                adjustments.append(str(change))
+                request = replace(
+                    request, start=change.start, end=change.end, options=options.copy()
+                )
         result = _report(raw, request, plugin.variants[args.strategy])
         result["history"] = {"requests": history.requests, "inserted": history.inserted}
+        if adjustments or history.flat_bars:
+            result["coverage"] = {
+                "requested_start": start,
+                "requested_end": END,
+                "adjustments": adjustments,
+                "flat_5m_bars": history.flat_bars,
+            }
+            notes = list(adjustments)
+            if history.flat_bars:
+                notes.append(
+                    f"{history.flat_bars:,} quiet five-minute candles carried the prior close with zero volume."
+                )
+            if result.get("quiet_skips"):
+                notes.append(
+                    f"Skipped {result['quiet_skips']:,} rebalances for zero volume in the book."
+                )
+            result["accounting"] = " ".join(
+                [result.get("accounting") or "", *notes]
+            ).strip()
     result["package"] = args.package
     result["source_id"] = plugin.source_id
     result["options"] = options

@@ -77,6 +77,7 @@ impl Replay {
         );
         let first = bars.first().context("No candle history")?;
         let bar_type = first.bar_type;
+        let mut previous_close = first.open;
         let mut clock = first
             .ts_event
             .as_u64()
@@ -118,17 +119,23 @@ impl Replay {
         let mut payments = settlements.into_iter().peekable();
         let count = bars.len();
         for (index, bar) in bars.into_iter().enumerate() {
+            let traded = bar.volume.is_positive();
             ensure!(
                 bar.instrument_id() == instrument.id
                     && bar.bar_type == bar_type
                     && Some(bar.ts_event.as_u64()) == clock.checked_add(STEP * NS)
                     && bar.ts_init == bar.ts_event
-                    && bar.volume.is_positive()
+                    && (traded
+                        || (bar.open == previous_close
+                            && bar.high == previous_close
+                            && bar.low == previous_close
+                            && bar.close == previous_close))
                     && bar.low.as_decimal() > Decimal::ZERO,
                 "Missing or invalid candle at {}",
                 clock / NS
             );
-            if clock >= start * NS {
+            previous_close = bar.close;
+            if clock >= start * NS && traded {
                 data.push(Data::Quote(venue::quote(
                     &instrument,
                     bar.open,
@@ -147,6 +154,10 @@ impl Replay {
                     slip,
                     clock + 200 * NS,
                 )?));
+            }
+            // A quiet bar advances the indicators and funding clock. Only the
+            // synthetic terminal liquidation can use a carried closing price.
+            if clock >= start * NS && (traded || index + 1 == count) {
                 data.push(Data::Quote(venue::quote(
                     &instrument,
                     bar.close,

@@ -24,7 +24,7 @@ use jiff::{
     civil::{Date, Time, Weekday},
     tz::TimeZone,
 };
-use log::{Level, LevelFilter, Log, Metadata, Record};
+use log::Level;
 use nautilus_backtest::{
     config::SimulatedVenueConfig,
     exchange::SimulatedExchange,
@@ -101,7 +101,6 @@ use nautilus_model::{
     instruments::stubs::currency_pair_btcusdt, orders::stubs::OrderFilledTestBuilder,
 };
 use nautilus_testkit::cache::TestCacheDatabaseControl;
-use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal::{Decimal, RoundingStrategy};
 use rust_decimal_macros::dec;
@@ -4613,42 +4612,6 @@ struct MockSimulationModule {
     counts: MockModuleCounts,
 }
 
-#[derive(Default)]
-struct CapturingLogger {
-    messages: Mutex<Vec<(Level, String)>>,
-}
-
-impl CapturingLogger {
-    fn clear(&self) {
-        self.messages.lock().clear();
-    }
-
-    fn messages(&self) -> Vec<(Level, String)> {
-        self.messages.lock().clone()
-    }
-}
-
-impl Log for CapturingLogger {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level() <= Level::Warn
-    }
-
-    fn log(&self, record: &Record<'_>) {
-        if self.enabled(record.metadata()) {
-            self.messages
-                .lock()
-                .push((record.level(), record.args().to_string()));
-        }
-    }
-
-    fn flush(&self) {}
-}
-
-static CAPTURING_LOGGER: CapturingLogger = CapturingLogger {
-    messages: Mutex::new(Vec::new()),
-};
-static CAPTURING_LOGGER_TEST_LOCK: Mutex<()> = Mutex::new(());
-
 struct AdjustmentSimulationModule {
     label: &'static str,
     adjustments: Vec<Money>,
@@ -5417,10 +5380,11 @@ fn test_cfd_swap_rolls_over_at_local_time_in_time_zone(
 
 #[rstest]
 fn test_cfd_swap_price_and_acknowledgement_retry_and_reset_isolation() {
-    let _guard = CAPTURING_LOGGER_TEST_LOCK.lock();
-    let _ = log::set_logger(&CAPTURING_LOGGER);
-    log::set_max_level(LevelFilter::Warn);
-    CAPTURING_LOGGER.clear();
+    if crate::test_logging::run_in_isolated_process() {
+        return;
+    }
+
+    let logger = crate::test_logging::CapturingLogger::install();
 
     let instrument = InstrumentAny::Cfd(cfd_gold());
     let instrument_id = instrument.id();
@@ -5467,7 +5431,7 @@ fn test_cfd_swap_price_and_acknowledgement_retry_and_reset_isolation() {
 
     assert_eq!(process(), SimulationModuleResult::NotReady);
     assert_eq!(process(), SimulationModuleResult::NotReady);
-    let messages = CAPTURING_LOGGER.messages();
+    let messages = logger.messages();
     assert_eq!(
         messages
             .iter()
@@ -5770,10 +5734,11 @@ fn test_fx_rollover_friday_to_monday_gap_books_monday_once(audusd_sim: CurrencyP
 fn test_missing_xrate_retries_emit_one_module_warning_and_no_cache_errors(
     audusd_sim: CurrencyPair,
 ) {
-    let _guard = CAPTURING_LOGGER_TEST_LOCK.lock();
-    let _ = log::set_logger(&CAPTURING_LOGGER);
-    log::set_max_level(LevelFilter::Warn);
-    CAPTURING_LOGGER.clear();
+    if crate::test_logging::run_in_isolated_process() {
+        return;
+    }
+
+    let logger = crate::test_logging::CapturingLogger::install();
 
     let instrument = InstrumentAny::CurrencyPair(audusd_sim);
     let mut raw_cache = Cache::default();
@@ -5825,7 +5790,7 @@ fn test_missing_xrate_retries_emit_one_module_warning_and_no_cache_errors(
         );
     }
 
-    let messages = CAPTURING_LOGGER.messages();
+    let messages = logger.messages();
     assert_eq!(
         messages
             .iter()
@@ -5851,10 +5816,11 @@ fn test_missing_rates_skip_instrument_and_do_not_stall_later_days(
     audusd_sim: CurrencyPair,
     gbpusd_sim: CurrencyPair,
 ) {
-    let _guard = CAPTURING_LOGGER_TEST_LOCK.lock();
-    let _ = log::set_logger(&CAPTURING_LOGGER);
-    log::set_max_level(LevelFilter::Warn);
-    CAPTURING_LOGGER.clear();
+    if crate::test_logging::run_in_isolated_process() {
+        return;
+    }
+
+    let logger = crate::test_logging::CapturingLogger::install();
 
     let supported = InstrumentAny::CurrencyPair(audusd_sim);
     let missing_rates = InstrumentAny::CurrencyPair(gbpusd_sim);
@@ -5932,7 +5898,7 @@ fn test_missing_rates_skip_instrument_and_do_not_stall_later_days(
         SimulationModuleResult::Completed(Vec::new())
     );
 
-    let messages = CAPTURING_LOGGER.messages();
+    let messages = logger.messages();
     assert_eq!(
         messages
             .iter()
@@ -5951,10 +5917,11 @@ fn test_unrepresentable_money_warns_once_without_error_across_recalculation(
     audusd_sim: CurrencyPair,
     gbpusd_sim: CurrencyPair,
 ) {
-    let _guard = CAPTURING_LOGGER_TEST_LOCK.lock();
-    let _ = log::set_logger(&CAPTURING_LOGGER);
-    log::set_max_level(LevelFilter::Warn);
-    CAPTURING_LOGGER.clear();
+    if crate::test_logging::run_in_isolated_process() {
+        return;
+    }
+
+    let logger = crate::test_logging::CapturingLogger::install();
 
     let unrepresentable = InstrumentAny::CurrencyPair(audusd_sim);
     let transient = InstrumentAny::CurrencyPair(gbpusd_sim);
@@ -6032,7 +5999,7 @@ fn test_unrepresentable_money_warns_once_without_error_across_recalculation(
         vec![rollover_amount(-3600)]
     );
 
-    let messages = CAPTURING_LOGGER.messages();
+    let messages = logger.messages();
     assert_eq!(
         messages
             .iter()

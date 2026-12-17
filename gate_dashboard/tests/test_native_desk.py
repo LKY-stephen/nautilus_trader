@@ -118,6 +118,34 @@ class TestNativeDesk(unittest.TestCase):
                     self.assertEqual(trade["opened"], entry * STEP)
                     self.assertEqual(D(trade["entry"]), price)
 
+    def test_quiet_rsi_bar_never_fills_a_pending_entry(self):
+        entry = 576 + 17
+        spec = Contract(D(1), D(1), D(10), D(0), D("0.001"))
+        bars = pullback(1)
+        price = bars[entry - 1].close
+        bars[entry] = MarketBar(price, price, price, price, D(0))
+        for end in (entry + 1, len(bars)):
+            with self.subTest(end=end):
+                result = replay_pullback(bars[:end], spec, {}, slippage=D(0))
+                self.assertEqual(result["trades"], [])
+                self.assertEqual(result["curve"][-1]["t"], end * STEP)
+        bars[entry] = replace(bars[entry], high=price + D("0.01"))
+        with self.assertRaisesRegex(ValueError, "invalid candle"):
+            replay_pullback(bars, spec, {})
+
+    def test_quiet_terminal_rsi_bar_keeps_funding_and_liquidates_the_open_book(self):
+        entry = 576 + 17
+        spec = Contract(D(1), D(1), D(10), D(0), D("0.001"))
+        bars = pullback(1)[: entry + 1]
+        price = bars[-1].close
+        bars.extend([MarketBar(price, price, price, price, D(0))] * 2)
+        rates = {(entry + 1) * STEP: (D("0.002"), D(100))}
+        result = replay_pullback(bars, spec, rates, slippage=D(0))
+        (trade,) = result["trades"]
+        self.assertEqual(trade["reason"], "End of data")
+        self.assertEqual(D(trade["funding"]), -2)
+        self.assertEqual(D(trade["exit"]), price)
+
     def test_funding_uses_preexisting_exposure_and_actual_account_cash(self):
         opened = (576 + 17) * STEP
         for direction in (1, -1):

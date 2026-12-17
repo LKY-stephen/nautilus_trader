@@ -9,7 +9,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from .execution import DAY, HOUR, MarketBar
-from .gate import FUNDING_CLOCK_SKEW, INTERVALS, GateError
+from .gate import FUNDING_CLOCK_SKEW, INTERVALS, GateError, number
 
 FIVE_MINUTES = INTERVALS["5m"]
 MARKET = Path(__file__).resolve().parents[1] / "shared_data" / "market"
@@ -37,36 +37,110 @@ SCENARIOS = {
 NATIVE_SCENARIOS = {"14d": ("14 days", END - 14 * DAY), **SCENARIOS}
 
 
-def archived_funding(
-    root: Path, symbol: str, start: int, end: int
-) -> tuple[dict, dict]:
-    """Return all available Gate funding and mark observations, including partial windows."""
-    filename = symbol.replace("_", "") + ".json.gz"
-    rates, marks = {}, {}
-    for field, values in (("settlements", rates), ("marks", marks)):
-        group = "funding" if field == "settlements" else field
-        files = sorted((root / field).glob(f"*/{filename}"))
-        for folder in (root / "hourly_rl", root / "hourly_rl" / "risk" / "cycle"):
+# The paired study's cache_rows names files by Binance root. Their funding
+# and marks are already in Gate units. Never infer aliases for other tokens.
+_FUNDING_ROOTS = {
+    "BONK_USDT": "1000BONK",
+    "CHEEMS_USDT": "1000CHEEMS",
+    "FLOKI_USDT": "1000FLOKI",
+    "LUNC_USDT": "1000LUNC",
+    "MOG_USDT": "1000000MOG",
+    "PEPE_USDT": "1000PEPE",
+    "RATS_USDT": "1000RATS",
+    "SATS_USDT": "1000SATS",
+    "SHIB_USDT": "1000SHIB",
+}
+
+
+class SettlementTimeError(GateError):
+    """A funding record cannot safely be moved back to the scheduled hour."""
+
+    def __init__(self, symbol: str, t: int) -> None:
+        super().__init__(f"Unexpected settlements timestamp for {symbol} at {t}")
+        self.boundary = t - t % HOUR
+
+
+def _funding_files(root: Path, filename: str) -> dict[str, list[Path]]:
+    hourly = root / "hourly_rl"
+    files = {}
+    for field, group in (("settlements", "funding"), ("marks", "marks")):
+        files[field] = sorted((root / field).glob(f"*/{filename}"))
+        for folder in (hourly, hourly / "risk" / "cycle"):
             path = folder / group / filename
             if path.is_file():
-                files.append(path)
-        for path in files:
+                files[field].append(path)
+    files["supplement"] = sorted((hourly / "supplement").glob(f"*/{filename}"))
+    return files
+
+
+def archived_funding(
+    root: Path,
+    symbol: str,
+    start: int,
+    end: int,
+    *,
+    previous_boundary: int | None = None,
+) -> tuple[dict, dict]:
+    """Return all available Gate funding and mark observations, including partial windows."""
+    files = _funding_files(root, symbol.replace("_", "") + ".json.gz")
+    alias = _FUNDING_ROOTS.get(symbol)
+    if alias and not any(files.values()):
+        files = _funding_files(root, f"{alias}USDT.json.gz")
+        snapshot = root / "gate.json"
+        if any(files.values()) and snapshot.is_file():
+            contracts = json.loads(snapshot.read_bytes(), parse_float=Decimal)
+            if any(row["name"] == f"{alias}_USDT" for row in contracts):
+                raise GateError(f"Ambiguous funding archive for {symbol}")
+
+    rates, marks, supplement = {}, {}, {}
+    for field, values in (
+        ("settlements", rates),
+        ("marks", marks),
+        ("supplement", supplement),
+    ):
+        for path in files[field]:
             with gzip.open(path) as stream:
                 rows = json.load(stream, parse_float=Decimal)
+            if not isinstance(rows, list):
+                raise GateError(f"Invalid {field} archive for {symbol}")
             for row in rows:
-                t, value = (row["t"], row["r"]) if isinstance(row, dict) else row
-                boundary = t // HOUR * HOUR
-                if not start <= boundary < end:
-                    continue
-                if t % HOUR > (FUNDING_CLOCK_SKEW if field == "settlements" else 0):
+                if field == "settlements" and isinstance(row, dict):
+                    t, value = row.get("t"), row.get("r")
+                elif isinstance(row, list) and len(row) == 2:
+                    t, value = row
+                else:
+                    raise GateError(f"Invalid {field} row for {symbol}")
+                if type(t) is not int:
                     raise GateError(f"Unexpected {field} timestamp for {symbol}")
-                amount = Decimal(value)
+                boundary = t // HOUR * HOUR
+                # A prior settlement can establish the schedule for unchecked
+                # hours. It already happened and cannot be charged in this run.
+                previous = (
+                    field == "settlements"
+                    and boundary == previous_boundary
+                    and t < start
+                )
+                if not previous and not start <= boundary < end:
+                    continue
                 if (
-                    not amount.is_finite()
+                    not previous
+                    and field == "settlements"
+                    and t % HOUR > FUNDING_CLOCK_SKEW
+                ):
+                    raise SettlementTimeError(symbol, t)
+                if field != "settlements" and t % HOUR:
+                    raise GateError(f"Unexpected {field} timestamp for {symbol}")
+                if field == "supplement" and boundary in marks:
+                    continue
+                amount = number(value)
+                if (
+                    amount is None
+                    or (field != "settlements" and amount <= 0)
                     or values.setdefault(boundary, amount) != amount
                 ):
                     raise GateError(f"Invalid or conflicting {field} for {symbol}")
 
+    marks.update(supplement)
     return rates, marks
 
 
@@ -124,8 +198,10 @@ def candle(symbol: str, t: int, o: str, h: str, low: str, c: str, v: str) -> Mar
 def aggregate(
     rows: Iterable[tuple[int, MarketBar]],
     step: int,
+    *,
+    include_quiet: bool = False,
 ) -> dict[int, MarketBar]:
-    """Aggregate only contiguous, traded candles aligned to UTC interval boundaries."""
+    """Aggregate contiguous UTC intervals, optionally including verified flat candles."""
     bars = {}
     bucket = []
     previous = None
@@ -133,7 +209,7 @@ def aggregate(
         if t % step == 0 or previous is None or t != previous + FIVE_MINUTES:
             bucket.clear()
         previous = t
-        if not bar.volume:
+        if not bar.volume and not include_quiet:
             bucket.clear()
             continue
         if step == FIVE_MINUTES:

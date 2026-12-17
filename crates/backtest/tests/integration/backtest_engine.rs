@@ -10632,6 +10632,10 @@ mod serial_tests {
     fn test_reset_run_with_shutdown_on_error_replays_data(
         crypto_perpetual_ethusdt: CryptoPerpetual,
     ) {
+        if crate::test_logging::run_in_isolated_process() {
+            return;
+        }
+
         let config = BacktestEngineConfig {
             shutdown_on_error: true,
             ..Default::default()

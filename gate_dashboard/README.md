@@ -2,7 +2,7 @@
 
 The desk opens on **Strategies**. Import and validate trusted local strategies here, then
 choose **Backtest** for a historical scenario or **Shadow** for paper execution on live
-inputs. You can upload a single Python file directly from the browser. Each paper session
+inputs. You can upload multiple Python strategies together in the browser. Each paper session
 manages its own feeds.
 
 **Node & testnet** controls the separate Nautilus market-data and Gate testnet workers.
@@ -71,13 +71,14 @@ using `--strategy-root gate_dashboard`, which loads both files automatically.
 In **Backtest**, select **14 days** and **All strategies** to compare the three bundled
 studies. If version 1 backtests are also active, select an individual native strategy to
 use **14 days**. The window runs from 2026-11-30 to 2026-12-14 UTC, exclusive of the end.
-The studies first load three days of warm-up. The worker uses the local archive and SQLite
-history, requesting missing data from Gate's unsigned public API. Missing or untraded
-candles block the run. Older gaps can exceed the venue's retention window.
+The studies first load three days of warm-up. The worker uses only SQLite history and
+the local market archive. The report gives the actual replay dates and any
+adjustments for contract launches or incomplete history.
 
 - [BTC RSI pullback](strategies/gate_rsi.py) updates the Nautilus Wilder RSI on completed
   five-minute and hourly bars. A pending entry checks the next opening quote. Synthetic
-  quotes follow open, low, high and close in that order. Stops and targets trade at available
+  quotes follow open, low, high and close in that order on traded bars. Quiet bars
+  advance RSI and funding without entry quotes. Stops and targets trade at available
   quotes. This assumed path can change the outcome when both levels fall inside one candle.
 - [BTC–ETH pairs and momentum](strategies/gate_portfolio.py) use the shared fifteen-minute
   signals and submit signed targets to a Rust Nautilus strategy. It checks the sizes of all
@@ -108,16 +109,25 @@ pending sandbox funding support. See the [migration status](RUST_MIGRATION.md).
 permissions, including access to local files and credentials. The checks verify the
 strategy interface and accounting behavior. They do not sandbox Python.
 
-1. In **Strategies → Import strategy**, choose one self-contained UTF-8 `.py` file up to
-   1 MiB. It must export [`build_strategy()`](#interface-version-1). Use a filename
-   starting with a letter and up to 64 letters, digits, hyphens or underscores before
-   the extension. The server must already have any required dependencies.
-2. Paste the upload code shown in the server terminal at startup. It also lives in
+1. In **Strategies → Import strategy**, choose one or more self-contained UTF-8 `.py`
+   files up to 1 MiB each. Each must export [`build_strategy()`](#interface-version-1).
+   Start each filename with a letter and use up to 64 letters, digits, hyphens or
+   underscores before the extension. The server must already have any required
+   dependencies.
+2. Review the selected files and paste the upload code once for the batch. The server
+   prints the code in the terminal at startup. It also lives in
    `strategy-imports/upload.key` under `GATE_DASHBOARD_STATE` and changes on each
    restart. Keep this code private.
-3. Select **Validate and import**. On success, choose **Backtest** or **Shadow** beside
-   the variant, configure its parameters and start the run. Backtest requires a
-   [replay function](#support-historical-replay).
+3. Select **Validate and import**. The dashboard checks each script in order. Successful
+   imports stay active if another file fails. For mixed results, review the reasons
+   beside each file and select **View library**. Retry only the failed scripts.
+4. Choose **Backtest** or **Shadow** beside the variant, configure its parameters
+   and start the run. Backtest requires a [replay function](#support-historical-replay).
+
+Batch imports skip existing packages and all files with conflicting package names.
+For example, `My-Book.py` and `my_book.py` have the same package ID. Use **Replace**
+on an individual upload to update it. If several scripts define the same variant ID,
+the first one that passes validation keeps it.
 
 The dashboard saves validated scripts in `strategy-imports/scripts.sqlite3` in its state
 directory. Enabled uploads are checked again on startup.
@@ -300,18 +310,47 @@ settlements = request.history.settlements(symbol)
   set of terms for the study. It does not reconstruct historical fee schedules.
 - `bars` returns a dictionary of [MarketBar](portfolio.py) values by UTC opening second.
   Intervals are `5m`, `15m`, `1h` and `4h`. The database retains five-minute observations.
-  Aggregation uses complete, aligned intervals with positive traded volume. Zero-volume
-  observations stay cached and are excluded from traded bars.
-- `settlements` maps scheduled UTC seconds to decimal `(rate, mark)` pairs. Missing marks
-  use the close of the preceding 15-minute Gate mark candle. An unresolved mark or
-  missing scheduled rate fails the replay.
+  A zero-volume observation or a separately verified quiet interval carries the last
+  contiguous close into all four prices with zero volume. A later price cannot seed
+  an earlier candle. Aggregation includes these flat intervals.
+- `settlements` maps scheduled UTC seconds to decimal `(rate, mark)` pairs. Both the
+  funding rate and the settlement mark must be available locally.
 - Both series accept optional `start` and `end` in UTC seconds. Warm-up may precede the
   scenario. Reads cannot extend beyond its end or include an open candle.
 
-The reader checks SQLite first, fills gaps from the read-only [archive](../shared_data/README.md)
-when available, then requests missing inputs from Gate's public API. Each completed page
-survives cancellation. Missing candles cause an error and remain eligible for retry.
-The report shows the number of inserted database records and public requests made through
+The backtest reader checks SQLite first and fills gaps from the read-only
+[archive](../shared_data/README.md). Dashboard replays never contact Gate through
+this reader. Studies using `market_data` start after every required contract has
+launched and had enough complete candles for warm-up. At an unresolved candle,
+funding rate or mark, the worker rebuilds the study through the last common
+complete interval. If warm-up or the first interval is incomplete, the error
+identifies the missing input. Repeating a run after repair uses the longer history.
+The `coverage` field records the requested dates, adjustments and flat candle count.
+
+The target executor rejects a rebalance when a held or requested contract has
+zero volume. Unrelated quiet contracts still supply prices to the strategy.
+The `quiet_skips` count identifies these rejections. The final account close and
+drawdown stops use synthetic closing quotes, which may include a carried price.
+Selecting a common start from all symbols used later in a run can bias the
+evaluation period. It does not change a strategy's training dates.
+
+Run a separate public candle repair with UTC epoch seconds and an exclusive end.
+
+```bash
+python/.venv/bin/python -m gate_dashboard.repair_history \
+  --history-db "$HOME/.gate-dashboard/history.sqlite3" \
+  --start 1795999800 --end 1796004000 BERA_USDT
+```
+
+The repair checks available recent timestamps through Gate's public endpoint.
+It saves valid pages before requesting more. On HTTP 429 it stops, so the same
+command can resume later. For sparse files it checks the sum of five-minute
+volumes against independently stored complete Gate eight-hour totals. Verified
+absences live in `quiet_candles`, separately from observed `candles`. An unmatched
+total stays unresolved and may require Gate's one-minute archive. The endpoint's
+historical limit can return HTTP 400 even if the request rate is low.
+
+The report shows the number of inserted database records and public requests through
 this reader. Older plugins can still use `request.data_root` for frozen research files.
 Direct file reads and a plugin's own network requests bypass the reader.
 
@@ -405,6 +444,87 @@ The dashboard saves the resolved options with its snapshots, records equity at j
 events and samples active sessions each minute in `runs.sqlite3`. Older journals retain
 their available samples.
 
+#### BTC/ETH options and funding
+
+The separate version 1 TestStrategy exports `btc_eth_option_curvature`,
+`btc_eth_option_depth` and `btc_eth_funding_differential` share a local paper feed.
+The option strategies use Gate data to choose signals. All three separate exports
+simulate Binance perpetual positions. The
+[publisher](pair_feed.py) only reads public market data and writes local files.
+
+Some manifests group the two option variants under `btc_eth_options`. That package
+reads the same option snapshot and manages its own Gate perpetual positions and
+settlements. Use the separate exports for the Binance simulation described below.
+
+Set the same absolute path in both terminals. Start one publisher before 23:58 UTC and
+keep it running daily, including days without a position reset.
+
+```bash
+export TESTSTRATEGY_BTC_ETH_FEED="$HOME/.gate-dashboard/btc-eth"
+python/.venv/bin/python -m gate_dashboard.native -m gate_dashboard.pair_feed --accept-ticker-time
+```
+
+In the [isolated research environment](#separate-strategies-from-account-credentials),
+start the dashboard with the strategy manifest or [upload](#upload-a-strategy) a trusted
+standalone plugin. Select the strategy in **Shadow** to see the last signal, next
+settlement, excluded contracts and errors. A heartbeat older than 90 seconds is stale.
+
+```bash
+export TESTSTRATEGY_BTC_ETH_FEED="$HOME/.gate-dashboard/btc-eth"
+python/.venv/bin/python -m gate_dashboard --research-only --strategy-root ../TestStrategy
+```
+
+**Clock choice.** The example explicitly accepts Gate's ticker publication time for
+the Greeks. Gate does not provide the separate calculation time in this stream. The
+publisher refreshes both chains, requires a boolean activity flag on each contract
+and requires ticker coverage for active contracts with eligible 3–10 day expiries.
+It pairs each usable ticker with a timestamped book update matching
+both prices and sizes in the final minute. It excludes unmatched contracts, rejects
+incomplete chains and records event and receipt times in nanoseconds. A local capture
+time alone cannot establish freshness.
+
+Depth uses both sides of the book and mark IV. Curvature also requires signed delta.
+Neither strategy requires gamma, theta or vega. If a matched ticker omits delta,
+the publisher marks the snapshot `depth_only`. Depth can use it while curvature
+waits without locking a target. An explicit null or invalid delta is a bad observation.
+The publisher checks prices and sizes against each instrument's increments.
+Readers check that both sides fit Nautilus precision. Gate ticker quantities must
+be whole contracts. Native observations can use the instrument's fractional size step.
+
+Without `--accept-ticker-time`, the command automates funding and settlements only.
+For a native source, run a single [PairPublisher](pair_feed.py) in your collector with
+the same directory lease as `serve`. Pass UTC midnight in seconds and the complete
+collection of `(CryptoOption, QuoteTick, OptionGreeks)` tuples to `stage_native`, then
+await `tick()` regularly. Use instrument precision for both prices and both quantities.
+The publisher accepts events from 60 seconds before midnight through midnight,
+received by publication and strictly before 00:05 UTC.
+
+| Daily file | UTC schedule and contents |
+|---|---|
+| `YYYY-MM-DD.options.json` | Before 00:05, the frozen chain, Gate perpetual midnight closes for strikes and Binance USDⓈ-M midnight closes for sizing. |
+| `YYYY-MM-DD.funding.json` | Before 00:05, the same sizing prices and 21 settled eight-hour rates strictly before midnight. |
+| `YYYY-MM-DD.settlement.json` | From 00:05, both Binance five-minute trade closes and signed funding per unit, summed from each settled rate times its own mark through midnight. |
+
+The publisher waits for the collection window to close and saves the midnight chain
+atomically in `YYYY-MM-DD.options.pending.json` before fetching references.
+Overdue settlements continue during collection. Once Binance sizing prices are
+available, the publisher fetches Gate strike references and Binance funding
+history independently. If capture fails, the funding signal can still be published.
+A restart before 00:05 UTC can reuse the chain after checking its checksum,
+date, observations and clock policy. Keep `--accept-ticker-time`
+enabled for a pending Gate ticker capture. The publisher removes the day's pending
+file after publication or at the cutoff. Shadow reads only the completed daily files.
+
+The publisher installs each complete file atomically and leaves published decisions
+unchanged. The dashboard validates the data at each read for the three supported
+version 1 TestStrategy exports, including older single-file uploads. Running a script
+outside the dashboard uses that script's own reader.
+
+Keep `pair-status.json` with the daily files so restarts retry unpaid dates
+in order. A missed signal cannot open a late position. A held account waits for the
+settlement to mark and apply funding, even on a non-reset day. The plugins allow new
+entries only with a locked signal and a settlement processed before 00:06.
+
 #### Resume a Shadow test
 
 Restart the dashboard with the same state directory, strategy source and feed settings.
@@ -414,7 +534,7 @@ the journal. The original run ID, settings, positions, costs and history stay to
 **Stop shadow** ends the run permanently. Stopped and failed runs stay closed. Only one
 dashboard process can manage the same state directory.
 
-The current TestStrategy allocation, Binance–Gate basket and altcoin pair exports have
+The current TestStrategy allocation, Binance–Gate basket, BTC/ETH and altcoin pair exports have
 [recovery support](shadow_recovery.py). The dashboard does not simulate trades during
 downtime. Each strategy handles overdue observations and missing feeds. Check the first
 fresh marks and funding after a restart.

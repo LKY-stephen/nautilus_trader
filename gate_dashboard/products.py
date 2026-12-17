@@ -109,12 +109,16 @@ class GateTerms:
                 )
         elif product == GateProduct.OPTIONS:
             symbol = row["name"]
+            underlying = product.underlying(symbol)
+            _, expiry, strike, side = symbol.split("-")
+            expiry_day = (date.fromisoformat(expiry) - date(1970, 1, 1)).days
             if (
-                row.get("underlying") != product.underlying(symbol)
-                or row.get("is_call") is not symbol.endswith("-C")
+                row.get("underlying") != underlying
+                or row.get("is_call") is not (side == "C")
+                or positive(row, "expiration_time") // 86400 != expiry_day
                 or (
                     "strike_price" in row
-                    and positive(row, "strike_price") != Decimal(symbol.split("-")[2])
+                    and positive(row, "strike_price") != Decimal(strike)
                 )
             ):
                 raise ValueError(

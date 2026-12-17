@@ -40,6 +40,7 @@ from .gate import (
     settle_for,
 )
 from .native import worker_environment
+from .pair_feed import FEED, read_status
 from .products import GateProduct
 from .research_worker import BacktestBusy, BacktestSpec, ResearchWorker
 from .scenarios import END, NATIVE_SCENARIOS, SCENARIOS
@@ -212,6 +213,7 @@ class Dashboard:
         self.research = ResearchWorker(self.shadow_store)
         self.shadows = {}
         self.shadow_tasks = {}
+        self.pair_feed = None
 
     def reload_credentials(self) -> None:
         if self.research_only:
@@ -233,6 +235,7 @@ class Dashboard:
         }
         return {
             "node": self.node.status(),
+            "pair_feed": self.pair_feed,
             "backtest_worker": self.research.status(),
             "test_node": self.test_node.status(),
             "as_of": current_ms(),
@@ -291,6 +294,12 @@ async def sample_equity(dashboard: Dashboard) -> None:
                     LOG.exception("Could not journal Shadow equity for %s", run.id)
 
 
+async def _watch_feed(dashboard: Dashboard, folder: Path) -> None:
+    while True:
+        dashboard.pair_feed = await asyncio.to_thread(read_status, folder)
+        await asyncio.sleep(5)
+
+
 async def _restore_strategies(app, dashboard: Dashboard) -> None:
     registry = app.state.strategies
     uploads = UploadStore(dashboard.shadow_store.path.parent)
@@ -341,13 +350,19 @@ async def lifespan(app):
         dashboard = app.state.dashboard = Dashboard(
             http, state, research_only=app.state.research_only
         )
+        monitors = []
         if not app.state.accounts_only:
             await _restore_strategies(app, dashboard)
-        sampler = asyncio.create_task(sample_equity(dashboard))
+            if folder := os.environ.get(FEED):
+                monitors.append(
+                    asyncio.create_task(_watch_feed(dashboard, Path(folder)))
+                )
+        monitors.append(asyncio.create_task(sample_equity(dashboard)))
         try:
             yield
         finally:
-            sampler.cancel()
+            for task in monitors:
+                task.cancel()
             for run in dashboard.shadows.values():
                 if not run.closed and run.state not in STOPPING:
                     try:
@@ -362,7 +377,7 @@ async def lifespan(app):
             await dashboard.node.stop()
             await dashboard.test_node.stop()
             _, unfinished = await asyncio.wait(
-                [sampler, *dashboard.shadow_tasks.values()], timeout=15
+                [*monitors, *dashboard.shadow_tasks.values()], timeout=15
             )
             if unfinished:
                 LOG.warning("%d Shadow tasks did not stop in time", len(unfinished))

@@ -15,10 +15,12 @@ from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import Protocol
 
 from .execution import TargetStudy
 from .history import MarketHistory
+from .pair_inputs import bind_pair_reader
 from .shadow import STOPPING, ShadowStore
 from .shadow_recovery import check_recovery
 from .strategy_uploads import UploadStore
@@ -440,6 +442,16 @@ class _ScriptLoader(importlib.abc.InspectLoader):
         return self.source
 
 
+def _build_plugin(module: ModuleType) -> StrategyPlugin:
+    factory = getattr(module, "build_strategy", None)
+    if not callable(factory) or inspect.iscoroutinefunction(factory):
+        raise ValueError("Define a synchronous build_strategy() function")
+    plugin = factory()
+    if isinstance(plugin, StrategyPlugin) and plugin.api_version == API_VERSION:
+        bind_pair_reader(module, plugin.variants)
+    return plugin
+
+
 def _uploaded_plugin(name: str, source: str) -> StrategyPlugin:
     """Run one approved, self-contained module without adding an import search path."""
     loader = _ScriptLoader(source)
@@ -452,10 +464,7 @@ def _uploaded_plugin(name: str, source: str) -> StrategyPlugin:
     sys.modules[key] = module
     try:
         loader.exec_module(module)
-        factory = getattr(module, "build_strategy", None)
-        if not callable(factory) or inspect.iscoroutinefunction(factory):
-            raise ValueError("Define a synchronous build_strategy() function")
-        plugin = factory()
+        plugin = _build_plugin(module)
     except SyntaxError as exc:
         raise ValueError(f"Line {exc.lineno}: {exc.msg}") from exc
     except ModuleNotFoundError as exc:
@@ -563,7 +572,7 @@ class StrategyRegistry:
             return self.validate_upload(name, self.uploads.source(name))
         module = self._module(name)
         source = Path(module.__file__).read_bytes()
-        return self._check(name, module.build_strategy(), source)
+        return self._check(name, _build_plugin(module), source)
 
     def validate_upload(self, name: str, source: str) -> StrategyPlugin:
         """Check a candidate before registering or saving it."""

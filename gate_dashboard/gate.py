@@ -20,6 +20,7 @@ from .products import GateProduct, GateTerms, positive
 PUBLIC_REST = "https://api.gateio.ws"
 TEST_REST = "https://api-testnet.gateapi.io"
 PUBLIC_WS = "wss://fx-ws.gateio.ws/v4/ws"
+OPTION_WS = "wss://op-ws.gateio.live/v4/ws/usdt"
 TEST_WS = "wss://ws-testnet.gate.com/v4/ws/futures"
 UNIVERSE = {
     "usdt": ("BTC_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT"),
@@ -39,6 +40,10 @@ class GateError(Exception):
     def __init__(self, message: str, *, uncertain: bool = False) -> None:
         super().__init__(message)
         self.uncertain = uncertain
+
+
+class GateRateLimit(GateError):
+    """Gate refused a request because its request budget was exhausted."""
 
 
 def number(value: object) -> Decimal | None:
@@ -165,16 +170,17 @@ class GateRest:
             raise GateError(
                 "Gate transport unavailable", uncertain=method != "GET"
             ) from exc
+        error = GateRateLimit if response.status_code == 429 else GateError
         try:
             result = response.json(parse_float=Decimal)
         except ValueError as exc:
-            raise GateError(
+            raise error(
                 f"Invalid Gate response (HTTP {response.status_code})",
                 uncertain=method != "GET",
             ) from exc
         if not response.is_success:
             label = result.get("label") if isinstance(result, dict) else None
-            raise GateError(
+            raise error(
                 f"Gate HTTP {response.status_code}" + (f" ({label})" if label else ""),
                 uncertain=method != "GET"
                 and (response.status_code in (408, 429) or response.status_code >= 500),
@@ -643,6 +649,46 @@ def quote_update(bid: object, ask: object, bid_size: object, ask_size: object) -
     if not all(values.values()) or Decimal(values["bid"]) >= Decimal(values["ask"]):
         return dict.fromkeys(values)
     return values
+
+
+async def option_messages(
+    names: Sequence[str],
+) -> AsyncIterator[tuple[str, dict, int, int]]:
+    """Stream a single subscription generation with the publication and receipt clocks."""
+    channels = ("options.book_ticker", "options.contract_tickers")
+    if not names or len(set(names)) != len(names):
+        raise ValueError("Expected distinct Gate option contracts")
+    for name in names:
+        GateProduct.OPTIONS.validate(name)
+    async with websockets.connect(
+        OPTION_WS, open_timeout=8, close_timeout=2, max_queue=1024
+    ) as socket:
+        for channel in channels:
+            await socket.send(
+                json.dumps(
+                    {
+                        "time": int(time.time()),
+                        "channel": channel,
+                        "event": "subscribe",
+                        "payload": list(names),
+                    }
+                )
+            )
+        while True:
+            raw = await asyncio.wait_for(socket.recv(), timeout=10)
+            receipt = time.time_ns()
+            message = json.loads(raw, parse_float=Decimal)
+            if not isinstance(message, dict) or message.get("error"):
+                raise GateError("Gate option subscription failed")
+            channel = message.get("channel")
+            if message.get("event") != "update" or channel not in channels:
+                continue
+            published = message.get("time")
+            if type(published) is not int:
+                raise GateError("Gate option publication time missing")
+            rows = message.get("result")
+            for row in _rows(rows if isinstance(rows, list) else [rows]):
+                yield channel, row, published, receipt
 
 
 async def market_messages(

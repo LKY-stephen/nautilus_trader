@@ -5,7 +5,10 @@ snapshot to reproduce older studies. Store models, account records and reports w
 strategy.
 
 The [dashboard history reader](../gate_dashboard/README.md#read-historical-inputs) fills
-gaps in SQLite from these paths under `market/` before requesting data from Gate.
+gaps in SQLite from these paths under `market/`. Studies use the common period
+after launch and warm-up through the first unresolved input. The
+[public repair command](../gate_dashboard/README.md#read-historical-inputs) stores
+evidence of quiet intervals separately from observed candles.
 
 | Input | Archive path |
 | ----- | ------------ |

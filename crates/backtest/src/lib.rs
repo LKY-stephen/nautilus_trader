@@ -112,3 +112,7 @@ pub mod node;
 
 #[cfg(feature = "python")]
 pub mod python;
+
+#[cfg(test)]
+#[path = "../tests/common/logging.rs"]
+mod test_logging;

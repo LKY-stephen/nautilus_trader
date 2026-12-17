@@ -74,7 +74,7 @@
             <div>
               <div class="eyebrow">STRATEGY MANAGEMENT</div>
               <h1>Strategies</h1>
-              <p>Import a strategy and choose a variant to test.</p>
+              <p>Import one or more strategies and choose a variant to test.</p>
             </div>
             <button class="button primary" id="open-import">
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -83,6 +83,7 @@
               Import strategy
             </button>
           </div>
+          <p id="strategy-validation" role="status"></p>
           <article class="panel library">
             <header class="panel-header">
               <h2>Strategy library</h2>
@@ -96,13 +97,12 @@
                 />
               </svg>
               <h2>Your strategy library is empty</h2>
-              <p>Upload a Python script to validate it and start testing.</p>
+              <p>Upload Python scripts to validate them and start testing.</p>
               <button class="button secondary" id="first-upload">
-                Upload a script
+                Upload scripts
               </button>
             </div>
           </article>
-          <p id="strategy-validation" role="status"></p>
           <dialog id="strategy-imports" aria-labelledby="import-title">
             <header class="panel-header">
               <h2 id="import-title">Import strategy</h2>
@@ -121,16 +121,17 @@
             </p>
             <form id="strategy-upload-form">
               <label id="script-picker" for="strategy-file"
-                >Python strategy
+                ><span id="script-label">Select one or more Python strategy files</span>
                 <input
                   id="strategy-file"
                   type="file"
                   accept=".py"
+                  multiple
                   required
                   aria-describedby="script-hint"
                 />
                 <small id="script-hint"
-                  >One UTF-8 .py file with build_strategy() · Up to 1 MiB</small
+                  >UTF-8 .py files with build_strategy() · Up to 1 MiB each</small
                 >
               </label>
               <label for="upload-code"
@@ -173,6 +174,10 @@
               </div>
             </form>
             <p id="import-status" role="status"></p>
+            <ul id="upload-files" aria-label="Selected scripts" hidden></ul>
+            <button class="button primary" id="finish-upload" hidden>
+              View library
+            </button>
             <form id="strategy-import-form" hidden>
               <label
                 >Or choose a saved strategy<select
@@ -422,6 +427,7 @@
             </form>
           </article>
           <div class="callout" id="shadow-status" role="status"></div>
+          <div class="callout" id="pair-feed" hidden></div>
           <div id="shadow-results" hidden>
             <div class="metrics" id="shadow-metrics"></div>
             <div class="result-layout">

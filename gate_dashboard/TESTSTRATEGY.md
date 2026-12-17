@@ -118,8 +118,12 @@ Leave fees, funding, drawdown accounting and final liquidation to the venue.
 `market_data` reads the worker's Gate history. It supports 300, 900 and 3600 second
 steps. Its default warm-up is three days. Keep the separate signal history needed by
 BG04213. When changing the Gate warm-up, pass the same duration to `market_data` and
-`TargetStudy`. Loading a missing public observation can contact Gate. Use a complete
-local fixture for offline tests.
+`TargetStudy`. Dashboard backtests use only the local history database and
+[market archive](../shared_data/README.md). Include warm-up in the stored data.
+The worker can rebuild the study after moving the start past a contract launch
+or clipping the end to the first uncovered interval. Derive signals and exits
+from the supplied dates on each call. Keep the decision history independent of
+the execution window.
 
 Custom archives also support a 30-second step for delayed pair orders. Supply
 real, aligned 30-second OHLCV bars, including warm-up. The five-minute public
@@ -129,9 +133,12 @@ For a custom archive, supply a dictionary keyed by Gate symbol. Each entry holds
 `(Contract.historical(spec), bars, funding)` from `gate_dashboard.execution`.
 `bars[open_second]` is a `MarketBar(open, close, high, low, volume)` with exact
 Decimal fields. `funding[boundary_second]` is a `(rate, mark)` pair for each settlement.
-The dashboard requires a complete aligned window with traded candles, tick size,
+The dashboard requires a complete aligned window with priced candles, tick size,
 multiplier, size limits and taker rate. Sparse daily rankings, aggregated funding cash
 and a returns series cannot reconstruct those inputs.
+Use a flat prior close with zero volume only for a verified no-trade interval.
+Target rebalances require volume in every held and requested contract. A missing
+timestamp without independent evidence still ends the continuous window.
 
 For an offline replay of already prepared data, call
 `replay_targets(study, start, end, slippage=Decimal("0.0002"))`. This returns the

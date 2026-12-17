@@ -175,6 +175,34 @@ class TestStrategyUploads(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue((await client.post(PACKAGE + "import")).json()[0]["loaded"])
 
+    async def test_batch_keeps_valid_scripts_on_both_sides_of_a_conflict(self) -> None:
+        second = SCRIPT.replace(
+            "example(),", 'example(), variants={"second": "Second"},'
+        )
+        async with self.dashboard() as client:
+            page = (await client.get("/")).text
+            self.assertRegex(page, r'<input\s+id="strategy-file"[^>]*\bmultiple\b')
+            first = await client.post(UPLOAD, content=SCRIPT)
+            self.assertEqual(first.status_code, 201)
+            with self.assertLogs("gate_dashboard.service", level="ERROR"):
+                conflict = await client.post(
+                    "/api/strategies/upload?filename=Conflict.py", content=SCRIPT
+                )
+            self.assertEqual(conflict.status_code, 422)
+            last = await client.post(
+                "/api/strategies/upload?filename=Second.py", content=second
+            )
+            self.assertEqual(last.status_code, 201, last.text)
+            self.assertEqual(last.json()[0], first.json()[0])
+
+        async with self.dashboard() as client:
+            entries = (await client.get("/api/strategies")).json()
+            self.assertEqual([entry["id"] for entry in entries], ["my_book", "second"])
+            self.assertTrue(all(entry["loaded"] for entry in entries))
+            page = (await client.get("/")).text
+            for variant in ("demo", "second"):
+                self.assertEqual(page.count(f'value="{variant}"'), 2)
+
     async def test_replacement_is_explicit_and_only_persists_after_validation(
         self,
     ) -> None:

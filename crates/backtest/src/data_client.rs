@@ -301,9 +301,6 @@ impl DataClient for BacktestDataClient {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard};
-
-    use log::{Level, LevelFilter, Log, Metadata, Record};
     use nautilus_common::messages::data::RequestInstruments;
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
@@ -351,53 +348,13 @@ mod tests {
         assert!(client.unsubscribe_bars(&unsubscribe).is_ok());
     }
 
-    struct RequestWarnCapture {
-        messages: Mutex<Vec<String>>,
-    }
-
-    impl RequestWarnCapture {
-        fn clear(&self) {
-            self.messages.lock().unwrap().clear();
-        }
-
-        fn messages(&self) -> Vec<String> {
-            self.messages.lock().unwrap().clone()
-        }
-    }
-
-    impl Log for RequestWarnCapture {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.level() == Level::Warn
-        }
-
-        fn log(&self, record: &Record<'_>) {
-            if self.enabled(record.metadata()) {
-                self.messages
-                    .lock()
-                    .unwrap()
-                    .push(record.args().to_string());
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
-    static REQUEST_WARN_CAPTURE: RequestWarnCapture = RequestWarnCapture {
-        messages: Mutex::new(Vec::new()),
-    };
-    static REQUEST_WARN_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn start_request_warn_capture() -> MutexGuard<'static, ()> {
-        let guard = REQUEST_WARN_TEST_LOCK.lock().unwrap();
-        let _ = log::set_logger(&REQUEST_WARN_CAPTURE);
-        log::set_max_level(LevelFilter::Warn);
-        REQUEST_WARN_CAPTURE.clear();
-        guard
-    }
-
     #[rstest]
     fn test_request_instruments_returns_unsupported_error() {
-        let _guard = start_request_warn_capture();
+        if crate::test_logging::run_in_isolated_process() {
+            return;
+        }
+
+        let logger = crate::test_logging::CapturingLogger::install();
 
         let client_id = ClientId::new("BACKTEST");
         let venue = Venue::new("BACKTEST");
@@ -419,8 +376,9 @@ mod tests {
             result.unwrap_err().to_string(),
             "Data client BACKTEST does not support RequestInstruments"
         );
-        assert!(REQUEST_WARN_CAPTURE.messages().is_empty());
+        assert!(logger.messages().is_empty());
     }
+
     #[rstest]
     fn test_option_chain_reference_price_is_unsupported() {
         let client_id = ClientId::new("BACKTEST");

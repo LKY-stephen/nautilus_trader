@@ -67,8 +67,11 @@ function make(tag, text, className) {
 async function request(path, options) {
   const response = await fetch(path, options);
   const data = await response.json();
-  if (!response.ok)
-    throw new Error(data.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    const error = new Error(data.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
@@ -1285,8 +1288,48 @@ function shadowActive(run) {
   return run && !["stopped", "interrupted", "failed"].includes(run.state);
 }
 
+function renderPairFeed(strategy) {
+  const panel = element("pair-feed");
+  const funding = strategy === "btc_eth_funding_differential";
+  panel.hidden =
+    !funding &&
+    strategy !== "btc_eth_option_curvature" &&
+    strategy !== "btc_eth_option_depth";
+  if (panel.hidden) return;
+  const feed = state.snapshot?.pair_feed;
+  if (!feed?.last) {
+    panel.classList.remove("error");
+    panel.textContent = "BTC/ETH feed status unavailable. Check the publisher and TESTSTRATEGY_BTC_ETH_FEED.";
+    return;
+  }
+  const signal = funding ? "funding" : "options";
+  const errors = [feed.errors.reference, feed.errors[signal], feed.errors.settlement];
+  if (!funding) errors.push(feed.errors.capture, feed.errors.cleanup);
+  const last = feed.last[signal];
+  const noDelta = strategy === "btc_eth_option_curvature" && feed.depth_only;
+  if (noDelta) errors.push("Signed delta unavailable for curvature");
+  const parts = [
+    `BTC/ETH publisher ${feed.state}`,
+    last
+      ? `${noDelta ? "Depth only" : "Last signal"} ${stamp(last)} UTC`
+      : "No signal published yet",
+    `Next settlement ${stamp(feed.next_settlement)} UTC`,
+  ];
+  if (!funding) {
+    parts.push(
+      `${feed.rejected} contracts excluded`,
+      feed.greek_clock === "ticker_publication"
+        ? "Greeks timed by Gate publication"
+        : "Native Greek event times",
+    );
+  }
+  panel.classList.toggle("error", feed.state !== "running" || errors.some(Boolean));
+  panel.textContent = [...parts, ...errors.filter(Boolean)].join(" · ");
+}
+
 function renderShadow() {
   const strategy = element("shadow-strategy");
+  renderPairFeed(strategy.value);
   const chosen = element("shadow-runs").value;
   const runs = state.snapshot?.shadows;
   const live = runs?.[strategy.value];
@@ -2020,7 +2063,109 @@ function renderLibrary() {
 
 let managingPackage = false;
 let uploadTarget = null;
-async function managePackage(id, action, file = null) {
+
+function scriptError(file) {
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}\.py$/.test(file.name))
+    return "Choose a .py file starting with a letter. Use up to 64 letters, digits, underscores or hyphens before the extension.";
+  if (!file.size || file.size > 1024 * 1024)
+    return "Choose a nonempty script up to 1 MiB.";
+  return "";
+}
+
+function prepareBatch(files) {
+  // Match upload_name() so neither spelling of a duplicate wins by file order.
+  const ids = files.map(({ name }) =>
+    name.endsWith(".py") ? name.slice(0, -3).toLowerCase().replaceAll("-", "_") : null,
+  );
+  const counts = new Map();
+  for (const id of ids) counts.set(id, (counts.get(id) || 0) + 1);
+  const saved = new Set(state.packages.map((item) => item.id));
+  const list = element("upload-files");
+  list.replaceChildren();
+  const ready = [];
+  files.forEach((file, index) => {
+    const id = ids[index];
+    let error = scriptError(file);
+    if (!error && counts.get(id) > 1) error = "Duplicate name in selection";
+    if (!error && saved.has(id)) error = "Already in the library";
+    const row = make("li");
+    const result = make("span", error || "Ready", error ? "down" : "");
+    row.append(make("code", file.name), result);
+    list.append(row);
+    if (!error) ready.push({ file, result });
+  });
+  list.scrollTop = 0;
+  return ready;
+}
+
+function postPackage(id, action, file, replace = false) {
+  const path =
+    action === "upload"
+      ? "/api/strategies/upload"
+      : "/api/strategies/" + encodeURIComponent(id) + "/" + action;
+  const headers = {};
+  const params = new URLSearchParams();
+  if (file || action === "delete")
+    headers["X-Strategy-Upload-Code"] = element("upload-code").value.trim();
+  if (action === "replace" || action === "delete")
+    headers["If-Match"] = '"' + uploadTarget.revision + '"';
+  if (file) {
+    headers["Content-Type"] = "application/octet-stream";
+    params.set("filename", file.name);
+    if (action === "upload" && replace) {
+      const saved = state.packages.find((p) => p.source === file.name);
+      if (saved.revision) headers["If-Match"] = '"' + saved.revision + '"';
+      params.set("replace", "true");
+    }
+  }
+  return request(file ? path + "?" + params : path, {
+    method: "POST",
+    headers,
+    body: file,
+  });
+}
+
+async function uploadBatch(files, status) {
+  const ready = prepareBatch(files);
+  let imported = 0;
+  let denied = false;
+  for (const [index, { file, result }] of ready.entries()) {
+    if (denied) {
+      result.textContent = "Not attempted";
+      continue;
+    }
+    status.textContent = `Checking ${index + 1} of ${ready.length} · ${file.name}`;
+    result.textContent = "Checking…";
+    try {
+      state.packages = await postPackage(null, "upload", file);
+      result.textContent = "Imported";
+      result.className = "up";
+      imported++;
+    } catch (error) {
+      result.textContent = error.message;
+      result.className = "down";
+      denied = error.status === 403;
+    }
+  }
+  const summary = `Imported ${imported} of ${files.length} scripts.`;
+  status.textContent = summary;
+  status.classList.toggle("down", imported !== files.length);
+  if (!imported) return;
+  element("upload-code").value = "";
+  if (imported === files.length) {
+    sessionStorage.setItem("strategy-message", summary);
+    location.reload();
+    return;
+  }
+  // Keep individual failures visible until the operator closes the dialog.
+  element("import-title").textContent = "Import results";
+  element("upload-warning").hidden = true;
+  element("strategy-upload-form").hidden = true;
+  element("strategy-import-form").hidden = true;
+  element("finish-upload").hidden = false;
+}
+
+async function managePackage(id, action, files = []) {
   if (managingPackage) return;
   managingPackage = true;
   const modal = element("strategy-imports");
@@ -2037,31 +2182,16 @@ async function managePackage(id, action, file = null) {
         ? "Unloading…"
         : "Checking interfaces, settings and paper journal…";
   try {
-    const path =
-      action === "upload"
-        ? "/api/strategies/upload"
-        : "/api/strategies/" + encodeURIComponent(id) + "/" + action;
-    const headers = {};
-    let query = "";
-    if (file || action === "delete")
-      headers["X-Strategy-Upload-Code"] = element("upload-code").value.trim();
-    if (action === "replace" || action === "delete")
-      headers["If-Match"] = '"' + uploadTarget.revision + '"';
-    if (file) {
-      headers["Content-Type"] = "application/octet-stream";
-      const params = new URLSearchParams({ filename: file.name });
-      if (action === "upload" && element("confirm-replace").checked) {
-        const saved = state.packages.find((p) => p.source === file.name);
-        if (saved.revision) headers["If-Match"] = '"' + saved.revision + '"';
-        params.set("replace", "true");
-      }
-      query = "?" + params;
+    if (action === "upload" && files.length > 1) {
+      await uploadBatch(files, status);
+      return;
     }
-    state.packages = await request(path + query, {
-      method: "POST",
-      headers,
-      body: file,
-    });
+    state.packages = await postPackage(
+      id,
+      action,
+      files[0],
+      element("confirm-replace").checked,
+    );
     if (action !== "validate") {
       // Load or remove the package's optional script and server-rendered variant choices
       const result = {
@@ -2095,6 +2225,7 @@ async function managePackage(id, action, file = null) {
     for (const control of controls) control.disabled = false;
     managingPackage = false;
     updateUploadActions();
+    if (!element("finish-upload").hidden) element("finish-upload").focus();
   }
 }
 
@@ -2104,7 +2235,10 @@ function openImport(item = null, action = "upload") {
   const replace = action === "replace";
   const form = element("strategy-upload-form");
   form.reset();
+  form.hidden = false;
   form.dataset.action = action;
+  element("finish-upload").hidden = true;
+  element("upload-files").hidden = true;
   element("import-title").textContent = remove
     ? "Delete strategy?"
     : replace
@@ -2119,6 +2253,10 @@ function openImport(item = null, action = "upload") {
   element("upload-warning").hidden = remove;
   element("script-picker").hidden = remove;
   element("strategy-file").disabled = remove;
+  element("strategy-file").multiple = !item;
+  element("script-label").textContent = replace
+    ? "Python strategy file"
+    : "Select one or more Python strategy files";
   element("cancel-upload").hidden = !item;
   element("strategy-import-form").hidden =
     Boolean(item) || !state.packages.some((p) => !p.loaded);
@@ -2134,11 +2272,12 @@ function openImport(item = null, action = "upload") {
       : "Validate and import";
   submit.disabled = false;
   element("import-status").textContent = "";
+  element("import-status").classList.remove("down");
   element("strategy-imports").showModal();
 }
 for (const id of ["first-upload", "open-import"])
   element(id).addEventListener("click", () => openImport());
-for (const id of ["cancel-upload", "close-import"])
+for (const id of ["cancel-upload", "close-import", "finish-upload"])
   element(id).addEventListener("click", () =>
     element("strategy-imports").close(),
   );
@@ -2148,42 +2287,53 @@ element("strategy-imports").addEventListener("cancel", (event) => {
 element("strategy-imports").addEventListener("close", () => {
   element("strategy-upload-form").reset();
   uploadTarget = null;
+  if (!element("finish-upload").hidden) location.reload();
 });
 element("strategy-file").addEventListener("change", (event) => {
-  const file = event.target.files[0];
+  const files = Array.from(event.target.files);
+  const [file] = files;
+  const batch = files.length > 1;
   const existing =
-    !uploadTarget && state.packages.find((p) => p.source === file?.name);
+    !uploadTarget &&
+    !batch &&
+    state.packages.find((p) => p.source === file?.name);
   const replace = Boolean(
     uploadTarget || (existing?.uploaded && !existing.loaded),
   );
   element("confirm-replace").checked = false;
   element("confirm-replace").required = replace;
   element("replace-upload").hidden = !replace;
-  let error = "";
-  if (file) {
-    if (
-      !/^[a-z][a-z0-9_-]{0,63}[.]py$/i.test(file.name) ||
-      !file.name.endsWith(".py")
-    )
-      error =
-        "Choose a .py file starting with a letter. Use up to 64 letters, digits, underscores or hyphens before the extension.";
-    else if (!file.size || file.size > 1024 * 1024)
-      error = "Choose a nonempty script up to 1 MiB.";
-    else if (existing && !existing.uploaded)
-      error = "That file belongs to a repository. Choose a different name.";
-    else if (existing?.loaded)
-      error = "Choose Replace on this strategy in the library.";
+  const submit = element("strategy-upload");
+  const status = element("import-status");
+  element("upload-files").hidden = !batch;
+  if (batch) {
+    const count = prepareBatch(files).length;
+    status.textContent = `${count} of ${files.length} scripts ready to import.`;
+    status.classList.toggle("down", !count);
+    submit.disabled = !count;
+    submit.textContent = count
+      ? `Validate and import ${count}`
+      : "Validate and import";
+    return;
   }
-  element("strategy-upload").disabled = Boolean(error);
-  element("import-status").classList.toggle("down", Boolean(error));
-  element("import-status").textContent = error;
+  let error = file ? scriptError(file) : "";
+  if (!error && existing && !existing.uploaded)
+    error = "That file belongs to a repository. Choose a different name.";
+  else if (!error && existing?.loaded)
+    error = "Choose Replace on this strategy in the library.";
+  submit.textContent = uploadTarget
+    ? "Validate and replace"
+    : "Validate and import";
+  submit.disabled = Boolean(error);
+  status.classList.toggle("down", Boolean(error));
+  status.textContent = error;
 });
 element("strategy-upload-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const file = element("strategy-file").files[0];
+  const files = Array.from(element("strategy-file").files);
   const action = event.currentTarget.dataset.action;
-  if (action === "delete" || file)
-    managePackage(uploadTarget?.id ?? file.name, action, file);
+  if (action === "delete" || files.length)
+    managePackage(uploadTarget?.id ?? files[0].name, action, files);
 });
 element("strategy-import-form").addEventListener("submit", (event) => {
   event.preventDefault();

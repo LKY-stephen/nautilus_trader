@@ -4,13 +4,16 @@ import gzip
 import json
 import tempfile
 import unittest
+from argparse import Namespace
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from gate_dashboard import backtest_worker
 from gate_dashboard.execution import HOUR
 from gate_dashboard.gate import GateError, GateRest
 from gate_dashboard.history import open_history
+from gate_dashboard.strategy_uploads import UploadStore
 
 SYMBOL = "BTC_USDT"
 PRICE = "1234.000000000000000001"
@@ -30,6 +33,95 @@ class TestMarketHistory(unittest.TestCase):
         self.archive = root / "market"
         self.archive.mkdir()
         self.request = self.enterContext(patch.object(GateRest, "_request"))
+
+    def test_uploaded_backtest_reports_the_first_local_gap_and_retries_from_disk(
+        self,
+    ) -> None:
+        source = """from dataclasses import replace
+from gate_dashboard.tests.test_strategy_imports import example
+
+def replay(request):
+    bars = request.history.bars("0G_USDT", end=request.start + 900)
+    return {
+        "closes": [str(bar.close) for bar in bars.values()],
+        "curve": [{"t": request.start, "c": 100}, {"t": request.end, "c": 100}],
+        "trades": [],
+    }
+
+def build_strategy():
+    return replace(example(), backtest=replay)
+"""
+        UploadStore(self.database.parent).save(
+            "book", "book.py", source, previous_enabled=None
+        )
+        args = Namespace(
+            strategy_root=None,
+            uploaded=True,
+            history_db=self.database,
+            package="book",
+            source_id=None,
+            strategy="demo",
+            period="crash",
+            options="{}",
+        )
+        self.enterContext(patch.object(backtest_worker, "MARKET", self.archive))
+        path = self.archive / "positioning" / "gate" / "202510" / "0G_USDT.gz"
+        path.parent.mkdir(parents=True)
+        with gzip.open(path, "wt", encoding="utf-8") as stream:
+            for t in (1760044500, 1760045100):
+                stream.write(f"{t},2,{PRICE},1240,1230,{PRICE}\n")
+        self.request.side_effect = AssertionError("Backtest contacted Gate")
+
+        with self.assertRaisesRegex(
+            ValueError, "5m candle for 0G_USDT at 2025-10-09 21:20 UTC"
+        ):
+            backtest_worker._imported(args)
+
+        with gzip.open(path, "wt", encoding="utf-8") as stream:
+            stream.write("1760044800,2,1235,1240,1230,1235\n")
+        report = backtest_worker._imported(args)
+        self.assertEqual(report["closes"], [PRICE, "1235", PRICE])
+        self.assertEqual(report["history"], {"requests": 0, "inserted": 1})
+        self.request.assert_not_awaited()
+
+    def test_local_history_requires_stored_terms_rates_and_marks(self) -> None:
+        spec = {
+            "name": SYMBOL,
+            "order_size_min": "1",
+            "order_size_max": "1000",
+            "quanto_multiplier": "0.001",
+            "taker_fee_rate": "0.00075",
+            "funding_interval": HOUR,
+        }
+        with open_history(
+            self.database, self.archive, HOUR, 2 * HOUR, local_only=True
+        ) as history:
+            with self.assertRaisesRegex(ValueError, "contract.*BTC_USDT"):
+                history.contract(SYMBOL)
+            (self.archive / "gate.json").write_text(
+                json.dumps([spec]), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(
+                ValueError, "funding.*BTC_USDT.*1970-01-01 01:00 UTC"
+            ):
+                history.settlements(SYMBOL)
+
+            rates = self.archive / "settlements" / "month" / "BTCUSDT.json.gz"
+            rates.parent.mkdir(parents=True)
+            rates.write_bytes(gzip.compress(json.dumps([[HOUR, "0.001"]]).encode()))
+            with self.assertRaisesRegex(
+                ValueError, "mark.*BTC_USDT.*1970-01-01 01:00 UTC"
+            ):
+                history.settlements(SYMBOL)
+
+            marks = self.archive / "marks" / "month" / "BTCUSDT.json.gz"
+            marks.parent.mkdir(parents=True)
+            marks.write_bytes(gzip.compress(json.dumps([[HOUR, PRICE]]).encode()))
+            self.assertEqual(
+                history.settlements(SYMBOL), {HOUR: (Decimal("0.001"), Decimal(PRICE))}
+            )
+            self.assertEqual(history.requests, 0)
+        self.request.assert_not_awaited()
 
     def test_only_fetches_holes_and_reuses_candles_across_intervals_and_workers(
         self,

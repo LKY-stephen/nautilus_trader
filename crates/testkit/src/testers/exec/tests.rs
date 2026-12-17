@@ -60,7 +60,7 @@ use nautilus_model::{
     orders::{LimitOrder, Order, OrderAny, stubs::OrderFilledTestBuilder},
     position::Position,
     stubs::TestDefault,
-    types::{Price, Quantity},
+    types::{Price, Quantity, fixed::HIGH_PRECISION_MODE},
 };
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_trading::Strategy;
@@ -3761,7 +3761,7 @@ fn test_order_submission_preserves_exact_qty_and_params(
     #[case] mode: &str,
     #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
 ) {
-    let quantity = if cfg!(feature = "high-precision") {
+    let quantity = if HIGH_PRECISION_MODE != 0 {
         Quantity::from("1.0000000000000001")
     } else {
         Quantity::from("12345678.123456789")

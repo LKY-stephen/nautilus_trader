@@ -25,7 +25,7 @@ STEP = INTERVALS["15m"]
 NS = 1_000_000_000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MarketBar:
     open: Decimal
     close: Decimal
@@ -234,6 +234,41 @@ def _targets(values: dict[str, Decimal]) -> dict[str, str]:
     return {s: format(v, "f") for s, v in values.items() if v}
 
 
+def add_funding_details(result: dict, data: MarketData, start: int, end: int) -> None:
+    """Pair native cash postings with the exact settlement observations used in replay."""
+    paid = received = ZERO
+    count = 0
+    for trade in result["trades"]:
+        symbol = trade["symbol"]
+        funding = data[symbol][2]
+        total = ZERO
+        for posting in trade["funding_postings"]:
+            t = posting["t"]
+            if not start <= t < end or t not in funding:
+                raise GateError(f"Missing funding observation for {symbol} at {t}")
+            rate, mark = funding[t]
+            posting.update(rate=format(rate, "f"), mark=format(mark, "f"))
+            amount = Decimal(posting["amount"])
+            total += amount
+            count += 1
+            if amount < 0:
+                paid -= amount
+            else:
+                received += amount
+
+        if total != Decimal(trade["funding"]):
+            raise GateError(f"Funding postings do not reconcile for {symbol}")
+
+    result.update(
+        funding_observations=sum(
+            1 for _, _, rates in data.values() for t in rates if start <= t < end
+        ),
+        funding_postings=count,
+        funding_paid=str(paid),
+        funding_received=str(received),
+    )
+
+
 def replay_targets(
     study: TargetStudy, start: int, end: int, slippage: Decimal = SLIPPAGE
 ) -> dict:
@@ -264,7 +299,12 @@ def replay_targets(
     for symbol, (_, _, funding) in study.data.items():
         for t, (rate, mark) in funding.items():
             if first <= t < end:
-                if t % study.step > FUNDING_CLOCK_SKEW:
+                # A confirmed late publication stays inside the first five-minute
+                # candle. The native executor applies it after that candle's open.
+                delayed = FUNDING_CLOCK_SKEW < t % HOUR < INTERVALS["5m"]
+                if t % study.step > FUNDING_CLOCK_SKEW and not (
+                    delayed and study.step >= INTERVALS["5m"]
+                ):
                     raise GateError(f"Invalid settlement timestamp {t}")
                 payments.setdefault(t, {})[symbol] = (
                     format(rate, "f"),
@@ -335,6 +375,7 @@ def replay_targets(
         )
     finally:
         account.dispose()
+    add_funding_details(result, study.data, first, end)
     result["curve"][0]["t"] = start
     if quiet_frames:
         result["missing_frames"] -= len(quiet_frames)

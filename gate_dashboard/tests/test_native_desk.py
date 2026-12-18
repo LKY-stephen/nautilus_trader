@@ -7,15 +7,15 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+import duckdb
 import httpx
 
 from gate_dashboard.engine import RSI_STEP as STEP
 from gate_dashboard.engine import run_catalog
 from gate_dashboard.execution import DAY, HOUR, SLIPPAGE, Contract, MarketBar
 from gate_dashboard.gate import GateError
-from gate_dashboard.history import open_history
 from gate_dashboard.native import manager
 from gate_dashboard.native_catalog import portfolio_inputs, write_catalog
 from gate_dashboard.performance import report
@@ -26,6 +26,7 @@ from gate_dashboard.shadow import ShadowStore
 from gate_dashboard.strategies.gate_rsi import build_strategy
 from gate_dashboard.strategy_imports import BacktestRequest, StrategyRegistry
 from gate_dashboard.tests.test_strategy_imports import example
+from shared_data.market_db import DATABASE
 
 D = Decimal
 SYMBOL = "BTC_USDT"
@@ -162,7 +163,10 @@ class TestNativeDesk(unittest.TestCase):
                 self.assertEqual(D(trade["funding"]), -direction * 2)
                 (posting,) = trade["funding_postings"]
                 self.assertEqual(posting["t"], opened + STEP)
+                self.assertEqual((posting["rate"], posting["mark"]), ("0.002", "100"))
                 self.assertEqual(D(posting["amount"]), -direction * 2)
+                self.assertEqual(report["funding_observations"], 2)
+                self.assertEqual(report["funding_postings"], 1)
                 self.assertEqual(D(trade["fee"]), D(trade["volume"]) * D("0.00075"))
                 self.assertEqual(D(report["curve"][-1]["c"]), 10000 + D(trade["net"]))
                 self.assertEqual(report["position_snapshots"][-1]["positions"], [])
@@ -201,12 +205,35 @@ class TestNativeWorker(unittest.IsolatedAsyncioTestCase):
         self.store = ShadowStore(self.root / "runs.sqlite3")
         self.worker = ResearchWorker(self.store)
         self.start = END - 14 * DAY
-        self.history = self.enterContext(
-            open_history(self.root / "history.sqlite3", self.root, self.start, END)
-        )
+        self.enterContext(patch("gate_dashboard.research_worker.MARKET", self.root))
 
     def seed_history(self, symbols, *, fee, rate):
-        bar = MarketBar(D(100), D(100), D(100), D(100), D(1))
+        market = self.root / "normalized"
+        market.mkdir()
+        first = self.start - 3 * DAY
+        with duckdb.connect(str(market / DATABASE)) as db:
+            db.execute(
+                "CREATE TABLE snapshot AS SELECT ? AS start_t, ? AS end_t", [first, END]
+            )
+            db.execute(
+                "CREATE TABLE contracts (venue VARCHAR, symbol VARCHAR, spec VARCHAR)"
+            )
+            db.execute("""CREATE TABLE checked_funding_gaps
+                (venue VARCHAR, symbol VARCHAR, previous_t BIGINT, next_t BIGINT)""")
+            db.execute("""CREATE TABLE funding
+                (venue VARCHAR, symbol VARCHAR, t BIGINT, paid_ms BIGINT,
+                 rate DECIMAL(18,8), mark DECIMAL(18,8))""")
+            db.execute(
+                """CREATE TABLE candles AS
+                SELECT 'gate' AS venue, symbol, t, price AS open, price AS high, price AS low,
+                       price AS close, 1::DECIMAL(18,8) AS volume, false AS synthetic
+                FROM unnest(?) AS names(symbol), range(?,?,300) AS times(t),
+                     (SELECT 100::DECIMAL(18,8) AS price)""",
+                [list(symbols), first, END],
+            )
+            self._seed_contracts(db, symbols, fee, rate)
+
+    def _seed_contracts(self, db, symbols, fee, rate):
         for symbol in symbols:
             spec = {
                 "name": symbol,
@@ -218,21 +245,13 @@ class TestNativeWorker(unittest.IsolatedAsyncioTestCase):
                 "order_price_round": "0.001",
                 "funding_interval": 8 * HOUR,
             }
-            with self.history._db as db:
-                db.execute(
-                    "INSERT INTO contracts VALUES (?,?)", (symbol, json.dumps(spec))
-                )
-                db.executemany(
-                    "INSERT INTO settlements VALUES (?,?,?,?)",
-                    (
-                        (symbol, t, rate, "100")
-                        if t % (8 * HOUR) == 0
-                        else (symbol, t, None, None)
-                        for t in range(self.start, END, HOUR)
-                    ),
-                )
-            self.history._save_bars(
-                symbol, ((t, bar) for t in range(self.start - 3 * DAY, END, STEP))
+            db.execute(
+                "INSERT INTO contracts VALUES ('gate',?,?)", [symbol, json.dumps(spec)]
+            )
+            db.execute(
+                """INSERT INTO funding SELECT 'gate', ?, t, t*1000, ?, 100
+                   FROM range(?,?,?) AS times(t)""",
+                [symbol, rate, self.start, END, 8 * HOUR],
             )
 
     async def test_flat_rsi_worker_repeats_and_persists_the_same_report(self):

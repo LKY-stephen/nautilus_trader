@@ -21,7 +21,7 @@ from .gate import (
     current_ms,
     number,
 )
-from .performance import equity_risk, performance
+from .performance import equity_risk, partial_window, performance
 from .portfolio import PortfolioSignals
 
 if TYPE_CHECKING:
@@ -311,6 +311,8 @@ class ShadowStore:
 
         # Repair old reports in the response only, preserving recorded values.
         stats = report.get("performance")
+        if stats and report.get("coverage"):
+            stats.setdefault("partial_window", partial_window(report))
         if not stats and {"net", "wins"} <= report.keys():
             report["performance"] = json.loads(dumps(performance(report)))
         elif stats and any(
@@ -349,10 +351,16 @@ class ShadowStore:
             ]
         for batch in batches:
             for item in batch["items"]:
-                if item["state"] == "completed" and "performance" not in item:
+                if item["state"] != "completed":
+                    continue
+                if "performance" not in item:
                     metrics = self._legacy_metrics(item["id"])
                     if metrics:
                         item["performance"] = metrics.copy()
+                elif "partial_window" not in item["performance"]:
+                    window = self._legacy_metrics(item["id"]).get("partial_window")
+                    if window:
+                        item["performance"]["partial_window"] = window
         return batches
 
 

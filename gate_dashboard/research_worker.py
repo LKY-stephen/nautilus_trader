@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .gate import GateError, current_ms
 from .native import manager, worker_environment
-from .scenarios import NATIVE_SCENARIOS
+from .scenarios import MARKET, NATIVE_SCENARIOS
 from .shadow import ShadowStore
 
 LOG = logging.getLogger(__name__)
@@ -215,6 +215,8 @@ class ResearchWorker:
                 "-m",
                 "gate_dashboard.backtest_worker",
                 *job.config,
+                "--market",
+                str(MARKET),
                 "--history-db",
                 str(self.store.path.parent / "history.sqlite3"),
                 env=env,

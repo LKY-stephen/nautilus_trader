@@ -15,7 +15,7 @@ from nautilus_trader.model import (
 )
 from nautilus_trader.persistence import ParquetDataCatalog
 
-from .execution import NS, SLIPPAGE, Contract, MarketBar
+from .execution import HOUR, NS, SLIPPAGE, Contract, MarketBar
 from .instruments import as_price, as_quantity, make_instrument
 
 
@@ -27,7 +27,12 @@ def perpetual(symbol: str, contract, observed_ns: int):
 
 
 def _bar_type(identifier: object, step: int) -> str:
-    interval = "30-SECOND" if step == 30 else f"{step // 60}-MINUTE"
+    if step == 30:
+        interval = "30-SECOND"
+    elif step == HOUR:
+        interval = "1-HOUR"
+    else:
+        interval = f"{step // 60}-MINUTE"
     return f"{identifier}-{interval}-LAST-EXTERNAL"
 
 

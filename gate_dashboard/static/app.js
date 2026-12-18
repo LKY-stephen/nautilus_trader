@@ -19,6 +19,13 @@ let comparisons = [];
 let displayedBatch = null;
 let backtestCount = 0;
 let comparisonParameters;
+const sharedRunKeys = new Set([
+  "decision_interval",
+  "max_drawdown_pct",
+  "trading_fee_bp",
+  "slippage_bp",
+  "switch_cost_bp",
+]);
 let historyVersion = 0;
 let historyTimer;
 let selectedReport = null;
@@ -385,22 +392,35 @@ function renderPerformance(result) {
   const switchCost = result.options?.switch_cost_bp;
   if (switchCost != null)
     costs.push(["One-way switch cost", switchCost + " bp"]);
-  if (result.taker_rates) {
+  const fees = new Set(Object.values(result.taker_rates || {}));
+  if (fees.size > 1) {
     for (const [symbol, fee] of Object.entries(result.taker_rates))
       costs.push(["Fee per side · " + symbol, rate(fee)]);
-  } else if (result.taker_rate != null || switchCost == null) {
-    costs.push(["Fee per side", rate(result.taker_rate)]);
+  } else if (fees.size || result.taker_rate != null || switchCost == null) {
+    costs.push([
+      "Trading fee per side",
+      rate(result.taker_rate ?? [...fees][0]),
+    ]);
   }
   if (result.slippage_rate != null || switchCost == null)
     costs.push([
-      result.report_version === 2 ? "Half-spread" : "Slippage per side",
+      result.report_version === 2 || result.options?.slippage_bp != null
+        ? "Half-spread"
+        : "Slippage per side",
       rate(result.slippage_rate),
     ]);
+  if (result.funding_observations != null)
+    costs.push(
+      ["Funding rates with marks", format(result.funding_observations, 0)],
+      ["Position settlements", format(result.funding_postings, 0)],
+      ["Funding paid · USDT", format(result.funding_paid, 4)],
+      ["Funding received · USDT", format(result.funding_received, 4)],
+    );
   metrics("cost-metrics", [
     ["Starting equity · USDT", format(p.starting_usdt)],
     ["Ending equity · USDT", format(p.ending_usdt)],
     ["Trading fees · USDT", format(result.commission, 4)],
-    ["Funding · USDT", signed(result.funding, "", 4)],
+    ["Net funding · USDT", signed(result.funding, "", 4)],
     ...costs,
     ["Net at " + stress + " · USDT", signed(result.stress_net), "No stress run"],
     ["Missing frames", format(result.missing_frames, 0)],
@@ -424,10 +444,13 @@ function renderBacktest(result) {
   if (result.engine) status.textContent += " · " + result.engine;
   if (result.engine_version) status.textContent += " " + result.engine_version;
   if (result.fill_model) status.textContent += " · " + result.fill_model;
+  const partial = result.performance?.partial_window;
   status.classList.toggle(
     "warning",
-    Boolean(result.depleted_at || result.drawdown_stop_at),
+    Boolean(partial || result.depleted_at || result.drawdown_stop_at),
   );
+  if (partial)
+    status.textContent += " · Partial window. " + partial.adjustments.join(" ");
   if (result.drawdown_stop_at)
     status.textContent +=
       " · Drawdown stop triggered " + stamp(result.drawdown_stop_at) + " UTC.";
@@ -459,7 +482,7 @@ function renderBacktest(result) {
     metric(
       "Funding",
       signed(result.funding, " USDT"),
-      "Cumulative · signed USDT",
+      "Positive received · negative paid",
     ),
   );
   renderPerformance(result);
@@ -625,7 +648,36 @@ function tradeDetails(trade, result) {
       trade.closed,
     ),
   );
-  box.append(summary, positions);
+  box.append(summary);
+  if (Array.isArray(trade.funding_postings) && trade.funding_postings.length) {
+    const details = make("details", null, "funding-details");
+    const list = make("div", null, "table-scroll");
+    const table = make("table");
+    const header = table.createTHead().insertRow();
+    for (const name of [
+      "Settlement · UTC",
+      "Rate (fraction)",
+      "Mark",
+      "Cash · USDT",
+    ])
+      header.append(make("th", name));
+    const rows = table.createTBody();
+    for (const posting of trade.funding_postings) {
+      rowValues(rows.insertRow(), [
+        [stamp(posting.t)],
+        [String(posting.rate ?? "—")],
+        [String(posting.mark ?? "—")],
+        [String(posting.amount), tone(posting.amount)],
+      ]);
+    }
+    list.append(table);
+    details.append(
+      make("summary", "Funding settlements · " + trade.funding_postings.length),
+      list,
+    );
+    box.append(details);
+  }
+  box.append(positions);
   return box;
 }
 
@@ -725,10 +777,14 @@ function chooseResult(id) {
 
 function comparisonSummary(batch) {
   const done = batch.items.filter((row) => row.state === "completed").length;
+  const partial = batch.items.filter(
+    (row) => row.performance?.partial_window,
+  ).length;
   const failed = batch.items.filter((row) => row.state === "failed").length;
   const running = batch.items.find((row) => row.state === "running");
   return [
     done + " of " + batch.items.length + " completed",
+    partial ? partial + " with partial history" : "",
     failed ? failed + " failed" : "",
     running ? "Running " + running.symbol : "",
     batch.state === "stopped" ? "Stopped" : "",
@@ -745,7 +801,13 @@ function drawdownSetting(options) {
 }
 
 function runSettings(options) {
-  return [options?.decision_interval, drawdownSetting(options)]
+  const fee = options?.trading_fee_bp;
+  return [
+    options?.decision_interval,
+    drawdownSetting(options),
+    fee != null ? fee + " bp fee" : "",
+    options?.slippage_bp != null ? options.slippage_bp + " bp half-spread" : "",
+  ]
     .filter(Boolean)
     .join(" · ");
 }
@@ -783,15 +845,26 @@ function showComparison(batch) {
       tr.classList.add("clickable");
       tr.addEventListener("click", () => chooseResult(row.id));
     }
-    const status = make("span", row.state, "run-state " + row.state);
+    const p = row.performance;
+    const partial = p?.partial_window;
+    const status = partial
+      ? make("span", "Partial window", "run-state partial")
+      : make("span", row.state, "run-state " + row.state);
+    if (partial) {
+      status.append(
+        make("small", stamp(partial.start) + " – " + stamp(partial.end) + " UTC"),
+        make("small", partial.adjustments.join(" ")),
+      );
+    }
     if (row.error) status.append(make("small", row.error));
     if (row.drawdown_stop_at)
       status.append(make("small", "Drawdown stop", "stop-triggered"));
-    const p = row.performance;
     rowValues(tr, [
       [label],
       [status],
       [signed(row.net), tone(row.net)],
+      [format(p?.commission, 4)],
+      [signed(p?.funding, "", 4), tone(p?.funding)],
       [percent(row.return), tone(row.return)],
       [format(p?.sharpe)],
       [percent(p?.annual_vol)],
@@ -896,7 +969,7 @@ async function runBacktest(event) {
   } else {
     params.set("strategy", element("research-strategy").value);
     for (const [name, value] of new FormData(element("backtest-form")))
-      if (name.startsWith("option.")) params.append(name, value);
+      if (name.startsWith("option.") && value !== "") params.append(name, value);
   }
   backtestBusy = true;
   ++historyVersion;
@@ -1356,7 +1429,9 @@ function renderShadow() {
   if (active && live.options) {
     for (const input of fields.elements) {
       const key = input.name.slice("option.".length);
-      if (Object.hasOwn(live.options, key)) input.value = live.options[key];
+      // Recorded settings are shown separately. Keep edits for the next run.
+      if (!sharedRunKeys.has(key) && Object.hasOwn(live.options, key))
+        input.value = live.options[key];
     }
   }
   const run =
@@ -1468,7 +1543,7 @@ async function controlShadow(action) {
   if (action === "resume") params.set("run_id", element("shadow-runs").value);
   if (action === "start") {
     for (const [name, value] of new FormData(element("shadow-form"))) {
-      if (name.startsWith("option.")) params.append(name, value);
+      if (name.startsWith("option.") && value !== "") params.append(name, value);
     }
   }
   shadowError = "";
@@ -1712,8 +1787,9 @@ function parameterField(parent, name, spec, optional = false) {
     if (domain.length) label.append(make("small", domain.join(" · ")));
   } else input.maxLength = 256;
   input.name = name;
-  input.required = !optional;
-  if (!optional) input.value = spec.default;
+  input.required = !optional && spec.default != null;
+  if (!optional) input.value = spec.default ?? "";
+  if (spec.default == null) input.placeholder = "Contract rate";
   label.append(input);
   parent.append(label);
   return input;
@@ -1722,6 +1798,34 @@ function parameterField(parent, name, spec, optional = false) {
 function parameterFallback(input, text) {
   if (input.options) input.options[0].text = text;
   else input.placeholder = text;
+}
+
+function strategyParameters(pkg, id, backtest) {
+  const specs = (backtest && pkg?.backtest_parameters) || pkg?.parameters || {};
+  const defaults = pkg?.variant_defaults?.[id];
+  if (!defaults) return specs;
+  const fields = { ...specs };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (Object.hasOwn(specs, key)) fields[key] = { ...specs[key], default: value };
+  }
+  return fields;
+}
+
+function defaultSummary(specs) {
+  const values = Object.entries(specs).map(([key, spec]) => {
+    const value = spec.default;
+    if (key === "decision_interval") return "Decision interval " + value;
+    if (key === "max_drawdown_pct")
+      return Number(value) === 0 ? "Drawdown stop off" : value + "% drawdown stop";
+    if (key === "trading_fee_bp")
+      return value == null ? "Contract taker fee" : value + " bp fee per side";
+    if (key === "slippage_bp") return value + " bp half-spread";
+    if (key === "capital_usdt") return value + " USDT";
+    if (key === "backtest_window")
+      return value === "all" ? "Full backtest window" : "Backtest window " + value;
+    return spec.label + " " + (value ?? "(optional)");
+  });
+  return values.length ? "Defaults · " + values.join(" · ") : "";
 }
 
 function buildComparisonParameters() {
@@ -1742,6 +1846,8 @@ function buildComparisonParameters() {
     "max_drawdown_pct",
     "decision_interval",
     "capital_usdt",
+    "trading_fee_bp",
+    "slippage_bp",
     "switch_cost_bp",
   ];
   const groups = new Map();
@@ -1749,14 +1855,14 @@ function buildComparisonParameters() {
 
   for (const pkg of state.packages) {
     if (!pkg.loaded || !pkg.validated || !pkg.backtest) continue;
-    const specs = pkg.backtest_parameters || pkg.parameters;
     for (const [id, name] of Object.entries(pkg.variants)) {
+      const specs = strategyParameters(pkg, id, true);
       const row = make("details", null, "variant-parameters");
       const heading = make("summary", name);
       const note = make("span");
       const inputs = make("div", null, "parameter-grid");
       heading.append(note);
-      row.append(heading, inputs);
+      row.append(heading, make("p", defaultSummary(specs)), inputs);
       const controls = [];
       for (const [key, spec] of Object.entries(specs)) {
         // A budget per strategy and a weight per contract can use the same key.
@@ -1781,7 +1887,7 @@ function buildComparisonParameters() {
           spec,
           true,
         );
-        controls.push({ key, spec, group, input });
+        controls.push({ key, spec, group, input, fields: {} });
         group.members.push(spec);
       }
       if (controls.length) individual.append(row);
@@ -1812,7 +1918,9 @@ function buildComparisonParameters() {
     const defaults = new Set(members.map((m) => m.default));
     parameterFallback(
       input,
-      defaults.size > 1 ? "Strategy defaults" : "Default · " + spec.default,
+      defaults.size > 1
+        ? "Strategy defaults"
+        : "Default · " + (spec.default ?? "contract rate"),
     );
     if (key === "decision_interval" && input.options) {
       for (const option of input.options) {
@@ -1832,15 +1940,22 @@ function buildComparisonParameters() {
     for (const { id, controls, note } of variants) {
       const resolved = Object.create(null);
       let edited = false;
-      for (const { key, spec, group, input } of controls) {
+      for (const control of controls) {
+        const { key, spec, group, input } = control;
         let shared = group.input?.value;
         if (shared && spec.choices.length && !spec.choices.includes(shared)) {
           if (!input.value) unsupported++;
           shared = "";
         }
         const inherited = shared || spec.default;
-        parameterFallback(input, "Use " + inherited);
-        resolved[key] = input.value || inherited;
+        parameterFallback(input, "Use " + (inherited ?? "contract rate"));
+        const value = input.value || inherited;
+        if (value != null) resolved[key] = value;
+        control.value = value ?? "";
+        for (const field of Object.values(control.fields)) {
+          if (field.isConnected && field.value !== control.value)
+            field.value = control.value;
+        }
         if (input.value) edited = true;
       }
       options[id] = resolved;
@@ -1885,7 +2000,22 @@ function buildComparisonParameters() {
     );
     values();
   }
-  return { container, values };
+  // Use the comparison override as the single draft for this strategy ID.
+  // Switching views never reads settings back from an active account.
+  function bind(view, id, key, field) {
+    if (!sharedRunKeys.has(key)) return;
+    const variant = variants.find((row) => row.id === id);
+    const control = variant?.controls.find((entry) => entry.key === key);
+    if (!control) return;
+    control.fields[view] = field;
+    field.value = control.value;
+    field.addEventListener("input", () => {
+      if (!field.validity.valid) return;
+      control.input.value = field.value;
+      values();
+    });
+  }
+  return { container, values, bind };
 }
 
 function buildParameters(view) {
@@ -1895,19 +2025,34 @@ function buildParameters(view) {
   fields.replaceChildren(
     make("legend", all ? "Shared settings" : "Parameters"),
   );
+  if (catalogReady) comparisonParameters ??= buildComparisonParameters();
   if (all) {
-    comparisonParameters ??= buildComparisonParameters();
-    fields.append(comparisonParameters.container);
+    if (comparisonParameters) fields.append(comparisonParameters.container);
   } else {
     const owner = state.packages.find(
       (p) => p.loaded && Object.hasOwn(p.variants, strategy),
     );
-    const specs =
-      (view === "research" && owner?.backtest_parameters) ||
-      owner?.parameters ||
-      {};
-    for (const [key, spec] of Object.entries(specs))
-      parameterField(fields, "option." + key, spec);
+    const specs = strategyParameters(owner, strategy, view === "research");
+    for (const [key, spec] of Object.entries(specs)) {
+      const field = parameterField(fields, "option." + key, spec);
+      comparisonParameters?.bind(view, strategy, key, field);
+    }
+    if (Object.keys(specs).length)
+      fields.append(make("p", defaultSummary(specs), "cost-note"));
+  }
+  if (
+    view === "research" &&
+    fields.querySelector('[name="option.trading_fee_bp"]')
+  ) {
+    const note = make("p", null, "cost-note");
+    note.textContent =
+      "1 bp = 0.01%. Fees default to each contract’s taker rate. Enter 0 for no commission. " +
+      "The half-spread raises buy prices and lowers sell prices, rounded outward to a tick. " +
+      "Funding applies only to positions held at settlement.";
+    if (fields.querySelector('[name$=".backtest_window"]'))
+      note.textContent +=
+        " Shorter active windows keep earlier days in cash and include them in annualized results.";
+    fields.append(note);
   }
   fields.hidden = !fields.elements.length;
 }
@@ -2031,9 +2176,8 @@ function renderLibrary() {
       const row = make("div", null, "variant");
       const name = make("div");
       name.append(make("strong", label));
-      const parameters = Object.values(item.parameters);
-      if (parameters.length)
-        name.append(make("small", parameters.map((p) => p.label).join(" · ")));
+      const summary = defaultSummary(strategyParameters(item, key, item.backtest));
+      if (summary) name.append(make("small", summary));
       row.append(name);
       if (item.loaded) {
         const links = make("div", null, "actions");

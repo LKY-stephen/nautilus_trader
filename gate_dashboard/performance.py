@@ -96,6 +96,21 @@ def equity_risk(result: dict) -> dict:
     }
 
 
+def partial_window(result: dict) -> dict | None:
+    """Flag shortened replays while keeping intentional cash periods in the scenario."""
+    coverage = result.get("coverage")
+    if not isinstance(coverage, dict) or not coverage.get("adjustments"):
+        return None
+    requested = coverage.get("requested_start"), coverage.get("requested_end")
+    if (result["start"], result["end"]) == requested:
+        return None
+    return {
+        "start": result["start"],
+        "end": result["end"],
+        "adjustments": coverage["adjustments"],
+    }
+
+
 def performance(result: dict) -> dict:
     """Compute fee-inclusive account and trade metrics and annotate the P&L chart."""
     curve = result["curve"]
@@ -128,6 +143,9 @@ def performance(result: dict) -> dict:
     return {
         "starting_usdt": capital,
         "ending_usdt": Decimal(curve[-1]["c"]),
+        "commission": result.get("commission"),
+        "funding": result.get("funding"),
+        "partial_window": partial_window(result),
         "return": net / capital,
         "apy": apy,
         **equity_risk(result),

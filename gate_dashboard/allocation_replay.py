@@ -1,9 +1,15 @@
-"""Backtest-only drawdown control for pre-stop allocation exports."""
+"""Backtest-only controls for compatible version 1 strategy exports."""
 
 from dataclasses import replace
 from decimal import Decimal
 
-from .strategy_imports import BacktestRequest, StrategyParameter, StrategyPlugin
+from .strategy_imports import (
+    TRADING_FEE,
+    BacktestRequest,
+    StrategyParameter,
+    StrategyPlugin,
+)
+from .target_export import standard_export
 
 _ALLOCATIONS = {
     "altcoins_dynamic_rl",
@@ -21,8 +27,20 @@ _STOP = StrategyParameter(
 
 
 def backtest_plugin(plugin: StrategyPlugin) -> StrategyPlugin:
-    """Prefer native risk controls. Never pass a stop to a legacy sizing model."""
+    """Expose desk controls only for supported replays, leaving paper sessions unchanged."""
     fields = plugin.parameters or {}
+    if (
+        plugin.backtest is not None
+        and "slippage_bp" in fields
+        and "trading_fee_bp" not in fields
+        and standard_export(plugin.backtest)
+    ):
+        spread = replace(fields["slippage_bp"], label="Synthetic half-spread (bp)")
+        return replace(
+            plugin,
+            parameters={**fields, "trading_fee_bp": TRADING_FEE, "slippage_bp": spread},
+        )
+
     if (
         plugin.backtest is None
         or len(plugin.variants) != 1

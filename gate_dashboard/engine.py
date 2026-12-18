@@ -11,7 +11,9 @@ from pathlib import Path
 from .execution import (
     DAY,
     STRESS_SLIPPAGE,
+    MarketData,
     TargetStudy,
+    add_funding_details,
     first_open,
     market_data,
     replay_targets,
@@ -19,7 +21,7 @@ from .execution import (
 from .native import binary, embedded, manager
 from .native_catalog import load_catalog, portfolio_inputs, write_catalog
 from .portfolio import UNIVERSES
-from .strategy_imports import BacktestRequest
+from .strategy_imports import TRADING_FEE, BacktestRequest
 
 RSI_STEP = manager().RSI_STEP
 
@@ -81,8 +83,10 @@ def run_catalog(path: Path, symbol: str, slippage: Decimal) -> dict:
             )
         )
 
+    result = _run(run, slippage)
+    add_funding_details(result, data, description["start"], description["end"])
     return {
-        **_run(run, slippage),
+        **result,
         **provenance("rsi_pullback"),
         "catalog_id": path.name,
         "manifest": description["contracts"],
@@ -110,8 +114,22 @@ def check_bars(data, start, end, step, warmup):
             previous = bar.close
 
 
+def with_trading_fee(data: MarketData, fee_bp: str | None) -> MarketData:
+    """Pin the effective per-fill rate without changing the source contract terms."""
+    if fee_bp is None:
+        return data
+
+    TRADING_FEE.check(fee_bp)
+    rate = Decimal(fee_bp) / 10_000
+    return {
+        symbol: (replace(contract, taker=rate), bars, funding)
+        for symbol, (contract, bars, funding) in data.items()
+    }
+
+
 def _archive(request, root, data, step, slippage, warmup=3 * DAY):
     check_bars(data, request.start, request.end, step, warmup)
+    data = with_trading_fee(data, request.options.get("trading_fee_bp"))
     inputs, manifest = portfolio_inputs(data)
     digest = write_catalog(
         root,

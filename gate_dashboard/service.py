@@ -832,7 +832,7 @@ async def backtest_all(request: Request):
         for key, label in replay.variants.items():
             overrides = settings.pop(key, {})
             try:
-                options = replay.resolve_options({**common, **overrides})
+                options = replay.resolve_options({**common, **overrides}, variant=key)
             except ValueError as exc:
                 raise ValueError(f"{label} · {exc}") from exc
             spec = BacktestSpec(key, package, root, options, plugin.source_id)
@@ -856,7 +856,9 @@ async def backtest(request: Request):
     package, plugin = registry.for_run(strategy)
     if not plugin.supports_backtest:
         raise ValueError("Choose an imported strategy with backtest support")
-    options = backtest_plugin(plugin).resolve_options(strategy_options(request))
+    options = backtest_plugin(plugin).resolve_options(
+        strategy_options(request), variant=strategy
+    )
     period = backtest_period(request, native=plugin.native_strategy is not None)
     try:
         return JSONResponse(
@@ -1007,7 +1009,8 @@ def _resume_shadow(
         raise ValueError("Only interrupted Shadow runs can be resumed")
     if (
         "options" not in saved
-        or plugin.resolve_options(saved["options"]) != saved["options"]
+        or plugin.resolve_options(saved["options"], variant=strategy)
+        != saved["options"]
     ):
         raise ValueError("The original Shadow settings are unavailable")
     return _start_shadow(
@@ -1039,7 +1042,9 @@ async def shadow_control(request: Request):
                 )
             existing = _resume_shadow(dashboard, plugin, strategy, ids[0])
         else:
-            options = plugin.resolve_options(strategy_options(request))
+            options = plugin.resolve_options(
+                strategy_options(request), variant=strategy
+            )
             if active and options:
                 return JSONResponse(
                     {"error": "Stop the current run before changing settings"}, 409

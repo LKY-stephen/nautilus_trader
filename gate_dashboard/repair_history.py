@@ -1,54 +1,68 @@
-"""Check missing Gate candle timestamps separately from offline backtests."""
+"""Prepare Gate candles, funding or contract sizes separately from offline backtests."""
 
 import argparse
-import gzip
 import json
 from datetime import UTC, datetime
-from decimal import Decimal
 from pathlib import Path
 
-from .execution import HOUR, first_open
+from .execution import Contract, first_open
 from .gate import GateError, GateRateLimit, current_ms, number
+from .history import VOLUME_BLOCK as BLOCK
 from .history import MarketHistory, _candle_page, open_history
 from .scenarios import FIVE_MINUTES, MARKET
 
-BLOCK = 8 * HOUR
 PAGE = 2000 * FIVE_MINUTES
 
 
-def _check_volume(history: MarketHistory, symbol: str, start: int, end: int) -> None:
-    """Certify sparse intervals only when a separate Gate total accounts for every trade."""
-    path = history._archive / "gate" / (symbol.replace("_", "") + ".json.gz")
-    if not path.is_file():
-        return
-    totals = {}
-    with gzip.open(path) as stream:
-        for row in json.load(stream, parse_float=Decimal):
-            t = row["t"]
-            if type(t) is not int or t % BLOCK:
-                raise GateError(f"Invalid Gate 8h timestamp for {symbol}")
-            if not start <= t < end:
-                continue
-            value = number(row.get("v"))
-            if t in totals or value is None or value < 0:
-                raise GateError(f"Invalid Gate 8h candle for {symbol}")
-            totals[t] = value
-    rows = history._db.execute(
-        "SELECT t,volume FROM candles WHERE symbol=? AND t>=? AND t<?",
-        (symbol, start, end),
+def repair_contract_size(history: MarketHistory, symbol: str) -> bool:
+    """Recover a truncated decimal minimum only from the same Gate configuration."""
+    spec = history.contract(symbol)
+    if (
+        spec.get("enable_decimal") is not True
+        or number(spec.get("order_size_min")) != 0
+    ):
+        return False
+    gate = history._public_client(symbol, "decimal contract size")
+    current = history._runner.run(gate.contract(symbol))
+    # Matching the symbol alone could import new terms into a pinned study.
+    fields = (
+        "create_time",
+        "config_change_time",
+        "quanto_multiplier",
+        "order_size_max",
+        "order_price_round",
     )
-    volumes = {t: Decimal(value) for t, value in rows}
-    quiet = []
-    for t, total in totals.items():
-        times = range(t, t + BLOCK, FIVE_MINUTES)
-        if sum(volumes.get(at, 0) for at in times) == total:
-            quiet.extend(
-                (symbol, at, "Gate 8h volume") for at in times if at not in volumes
-            )
+    if (
+        not isinstance(current, dict)
+        or current.get("name") != symbol
+        or current.get("enable_decimal") is not True
+        or current.get("type") != spec.get("type")
+        or any(
+            (value := number(spec.get(k))) is None
+            or value <= 0
+            or number(current.get(k)) != value
+            for k in fields
+        )
+    ):
+        raise GateError(f"Gate contract configuration changed for {symbol}")
+    minimum = Contract.parse(current).minimum
+    if minimum >= 1:
+        raise GateError(f"Expected a fractional minimum for {symbol}")
+    updated = {**spec, "order_size_min": str(minimum)}
+    Contract.parse(updated)
     with history._db:
-        history.inserted += history._db.executemany(
-            "INSERT OR IGNORE INTO quiet_candles VALUES (?,?,?)", quiet
+        original = history._db.execute(
+            "SELECT spec FROM contracts WHERE symbol=?", (symbol,)
+        ).fetchone()
+        if not original or json.loads(original[0]) != spec:
+            raise GateError(f"Stored contract changed for {symbol}")
+        changed = history._db.execute(
+            "UPDATE contracts SET spec=? WHERE symbol=? AND spec=?",
+            (json.dumps(updated, allow_nan=False), symbol, original[0]),
         ).rowcount
+        if changed != 1:
+            raise GateError(f"Stored contract changed for {symbol}")
+    return True
 
 
 def repair_candles(
@@ -77,13 +91,33 @@ def repair_candles(
         page = _candle_page(symbol, rows, first, last)
         history._save_bars(symbol, page.items())
     if left < right:
-        _check_volume(history, symbol, max(left, first_open(launch, BLOCK)), right)
+        history._verify_quiet(symbol, left, right)
     return history._missing(symbol, start, end)
+
+
+def repair_funding(history: MarketHistory, symbol: str, start: int, end: int) -> int:
+    """Cache settled rates and their marks from launch through the exclusive cutoff."""
+    start, end = history._window(symbol, start, end)
+    launch = int(history.contract(symbol).get("launch_time") or 0)
+    if launch >= end:
+        raise ValueError(f"No funding window after launch for {symbol}")
+    return len(history.settlements(symbol, start=max(start, launch), end=end))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history-db", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--funding-only",
+        action="store_true",
+        help="Cache settled funding rates and mark prices without fetching trade candles",
+    )
+    mode.add_argument(
+        "--contract-sizes-only",
+        action="store_true",
+        help="Verify and repair zero minimums in decimal-enabled contract snapshots",
+    )
     parser.add_argument(
         "--start", type=int, required=True, help="First UTC epoch second"
     )
@@ -92,9 +126,19 @@ def main() -> None:
     )
     parser.add_argument("symbols", nargs="+")
     args = parser.parse_args()
+    repaired = 0
     with open_history(args.history_db, MARKET, args.start, args.end) as history:
         for symbol in args.symbols:
             try:
+                if args.contract_sizes_only:
+                    changed = repair_contract_size(history, symbol)
+                    repaired += int(changed)
+                    print(f"{symbol} minimum {'repaired' if changed else 'unchanged'}")
+                    continue
+                if args.funding_only:
+                    count = repair_funding(history, symbol, args.start, args.end)
+                    print(f"{symbol} has {count} funding rates with settlement marks")
+                    continue
                 gaps = repair_candles(history, symbol, args.start, args.end)
             except GateRateLimit:
                 print(
@@ -108,9 +152,14 @@ def main() -> None:
                 )
             else:
                 print(f"{symbol} has complete candle coverage")
-        print(
-            f"Saved {history.inserted} records using {history.requests} public requests"
-        )
+        if args.contract_sizes_only:
+            print(
+                f"Repaired {repaired} minimums using {history.requests} public requests"
+            )
+        else:
+            print(
+                f"Saved {history.inserted} records using {history.requests} public requests"
+            )
 
 
 if __name__ == "__main__":

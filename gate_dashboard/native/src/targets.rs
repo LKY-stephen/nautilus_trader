@@ -21,11 +21,13 @@ use anyhow::{Context, Result, ensure};
 use nautilus_backtest::engine::BacktestEngine;
 use nautilus_common::actor::DataActor;
 use nautilus_model::{
+    accounts::Account,
     data::{Data, FundingRateUpdate, MarkPriceUpdate, QuoteTick},
     enums::OrderSide,
     events::{OrderDenied, OrderRejected},
+    fees::calculate_maker_taker_commission,
     identifiers::{InstrumentId, StrategyId},
-    instruments::CryptoPerpetual,
+    instruments::{CryptoPerpetual, InstrumentAny},
     position::Position,
     types::{Price, Quantity},
 };
@@ -58,6 +60,13 @@ fn verify_fills(
 enum Action {
     Exit,
     Enter(OrderSide, Quantity),
+}
+
+#[derive(Debug)]
+enum Rebalance {
+    Accepted { entered: bool },
+    SizeRejected,
+    InsufficientBalance,
 }
 
 #[derive(Debug, Default)]
@@ -113,6 +122,7 @@ impl DataActor for Targets {
 pub(crate) struct TargetAccount {
     engine: BacktestEngine,
     instruments: BTreeMap<String, CryptoPerpetual>,
+    fees: BTreeMap<String, Decimal>,
     slip: Decimal,
     capital: Decimal,
     commands: Rc<RefCell<Commands>>,
@@ -169,6 +179,7 @@ impl TargetAccount {
         Ok(Self {
             engine,
             instruments,
+            fees,
             slip,
             capital,
             commands,
@@ -228,12 +239,60 @@ impl TargetAccount {
             .instruments
             .get(symbol)
             .context("Unknown Gate contract")?;
-        venue::quote(
+        venue::historical_quote(
             instrument,
             Price::from_decimal(Decimal::from_str_exact(price)?)?,
             self.slip,
             time,
         )
+    }
+
+    // The free balance excludes gains on legs we keep. Realizing a loss on
+    // another leg can leave no cash for a replacement even with positive equity.
+    fn can_fund(
+        &self,
+        time: u64,
+        prices: &Prices,
+        open: &BTreeMap<String, Position>,
+        exits: &BTreeMap<String, Action>,
+        entries: &BTreeMap<String, Action>,
+    ) -> Result<bool> {
+        let instrument = self.instruments.values().next().context("No instruments")?;
+        let cache = self.engine.kernel().cache();
+        let mut free = cache
+            .borrow()
+            .account_for_venue(&instrument.id.venue)
+            .context("Missing Gate account")?
+            .balance_free(Some(instrument.settlement_currency))
+            .context("Missing USDT balance")?
+            .as_decimal();
+        for (symbol, action) in exits.iter().chain(entries) {
+            let quote = self.tick(symbol, &prices[symbol], time)?;
+            let (qty, price) = match action {
+                Action::Exit => {
+                    let position = &open[symbol];
+                    let price = if position.signed_qty > Decimal::ZERO {
+                        quote.bid_price
+                    } else {
+                        quote.ask_price
+                    };
+                    free += position.unrealized_pnl(price)?.as_decimal();
+                    (position.quantity, price)
+                }
+                Action::Enter(OrderSide::Buy, qty) => (*qty, quote.ask_price),
+                Action::Enter(_, qty) => (*qty, quote.bid_price),
+            };
+            let contract = InstrumentAny::CryptoPerpetual(self.instruments[symbol].clone());
+            free -= calculate_maker_taker_commission(
+                &contract,
+                qty,
+                price,
+                self.fees[symbol],
+                Some(false),
+            )?
+            .as_decimal();
+        }
+        Ok(free >= Decimal::ZERO)
     }
 
     fn rebalance(
@@ -242,7 +301,7 @@ impl TargetAccount {
         prices: Prices,
         targets: Prices,
         reason: &str,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Rebalance> {
         ensure!(time < u64::MAX, "Timestamp out of range");
         let open = self.open();
         if open
@@ -250,7 +309,7 @@ impl TargetAccount {
             .chain(targets.keys())
             .any(|s| !prices.contains_key(s))
         {
-            return Ok(None);
+            anyhow::bail!("Missing execution price for open or requested exposure");
         }
         let mut expected = BTreeMap::new();
         let mut entries = BTreeMap::new();
@@ -266,12 +325,12 @@ impl TargetAccount {
                 (OrderSide::Sell, quote.bid_price.as_decimal())
             };
             let Some(qty) = venue::size(i, price, target.abs())? else {
-                return Ok(None);
+                return Ok(Rebalance::SizeRejected);
             };
             if (qty.as_decimal() * i.multiplier.as_decimal() * price - target.abs()).abs()
                 > target.abs() / Decimal::TEN
             {
-                return Ok(None);
+                return Ok(Rebalance::SizeRejected);
             }
             expected.insert(
                 symbol.clone(),
@@ -298,10 +357,16 @@ impl TargetAccount {
                 }
             }
             exits.insert(symbol.clone(), Action::Exit);
+        }
+        let entered = !entries.is_empty();
+        if entered && !self.can_fund(time, &prices, &open, &exits, &entries)? {
+            return Ok(Rebalance::InsufficientBalance);
+        }
+        for symbol in exits.keys() {
+            let p = &open[symbol];
             self.reasons
                 .insert((p.instrument_id, p.ts_opened.as_u64()), reason.to_string());
         }
-        let entered = !entries.is_empty();
         if entered {
             self.group += 1;
         }
@@ -328,7 +393,7 @@ impl TargetAccount {
             .into_iter()
             .map(|(symbol, p)| (symbol, p.signed_qty));
         verify_fills(expected, filled)?;
-        Ok(Some(entered))
+        Ok(Rebalance::Accepted { entered })
     }
 
     fn snapshot(&mut self, time: u64) -> Value {
@@ -480,6 +545,8 @@ impl TargetAccount {
         let mut depleted = None;
         let mut missing = 0;
         let mut skipped = 0;
+        let mut size_skips = 0;
+        let mut balance_skips = 0;
         for t in (start as i64 - warmup as i64..end as i64).step_by(step as usize) {
             let (frame, opens, closes): Frame = frame_at.call1((t,))?.extract()?;
             let closed = t + step as i64;
@@ -518,8 +585,15 @@ impl TargetAccount {
                         .rebalance(time + 2, opens, targets, &reason)
                         .map_err(invalid)?
                     {
-                        None => skipped += 1,
-                        Some(entry) => {
+                        Rebalance::SizeRejected => {
+                            skipped += 1;
+                            size_skips += 1;
+                        }
+                        Rebalance::InsufficientBalance => {
+                            skipped += 1;
+                            balance_skips += 1;
+                        }
+                        Rebalance::Accepted { entered: entry } => {
                             entered = entry;
                             accepted_equity = before;
                             snapshots.push(self.snapshot(t as u64));
@@ -578,15 +652,8 @@ impl TargetAccount {
             if let Some(reason) = reason {
                 pending = None;
                 if active {
-                    if self
-                        .rebalance(at - 4, closes, Prices::new(), reason)
-                        .map_err(invalid)?
-                        .is_none()
-                    {
-                        return Err(PyValueError::new_err(
-                            "Missing exit prices for open exposure",
-                        ));
-                    }
+                    self.rebalance(at - 4, closes, Prices::new(), reason)
+                        .map_err(invalid)?;
                     snapshots.push(self.snapshot(closed as u64));
                     equity = self.mark(at - 1, &Prices::new()).map_err(invalid)?;
                 }
@@ -604,6 +671,12 @@ impl TargetAccount {
             "curve":curve, "trades":self.rows(positions).map_err(invalid)?,
             "position_snapshots":snapshots, "skipped":skipped, "missing_frames":missing,
         });
+        if size_skips > 0 {
+            result["size_skips"] = json!(size_skips);
+        }
+        if balance_skips > 0 {
+            result["balance_skips"] = json!(balance_skips);
+        }
         if let Some(time) = depleted {
             result["depleted_at"] = json!(time);
         }

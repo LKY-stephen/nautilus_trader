@@ -162,6 +162,34 @@ class TestContract(unittest.TestCase):
             ):
                 check_plugin(invalid, set())
 
+    def test_variant_defaults_are_validated_individually(self):
+        interval = StrategyParameter(
+            label="Decision interval", kind="choice", choices=("1d", "7d"), default="7d"
+        )
+        plugin = replace(
+            example(),
+            parameters={"decision_interval": interval},
+            variant_defaults={"demo_two": {"decision_interval": "1d"}},
+            create_configured=lambda key, store, options: ExampleSession(key, store),
+        )
+        check_plugin(plugin, set())
+        self.assertEqual(
+            plugin.resolve_options({}, variant="demo"), {"decision_interval": "7d"}
+        )
+        self.assertEqual(
+            plugin.resolve_options({}, variant="demo_two"), {"decision_interval": "1d"}
+        )
+        override = {"decision_interval": "7d"}
+        self.assertEqual(plugin.resolve_options(override, variant="demo_two"), override)
+        for invalid in (
+            {"missing": {}},
+            {"demo": {"unknown": "1d"}},
+            {"demo": {"decision_interval": "8h"}},
+            {"demo": {"decision_interval": None}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check_plugin(replace(plugin, variant_defaults=invalid), set())
+
     def test_rejects_invalid_plugins_before_activation(self):
         for overrides in (
             {"api_version": True},
@@ -375,7 +403,7 @@ def build_strategy():
             report = (await client.post(backtest)).json()
             self.assertEqual(report["received"], {"limit": "1"})
             self.assertEqual(report["options"], report["received"])
-            self.assertTrue((self.root / "history.sqlite3").is_file())
+            self.assertFalse((self.root / "history.sqlite3").exists())
             response = await client.post(start + "&option.limit=2")
             await dashboard.shadow_tasks["demo"]
             self.assertEqual(response.json()["options"], {"limit": "2"})

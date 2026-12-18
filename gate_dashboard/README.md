@@ -71,8 +71,8 @@ using `--strategy-root gate_dashboard`, which loads both files automatically.
 In **Backtest**, select **14 days** and **All strategies** to compare the three bundled
 studies. If version 1 backtests are also active, select an individual native strategy to
 use **14 days**. The window runs from 2026-11-30 to 2026-12-14 UTC, exclusive of the end.
-The studies first load three days of warm-up. The worker uses only SQLite history and
-the local market archive. The report gives the actual replay dates and any
+The studies first load three days of warm-up. The worker reads the local market
+database offline. The report gives the actual replay dates and any
 adjustments for contract launches or incomplete history.
 
 - [BTC RSI pullback](strategies/gate_rsi.py) updates the Nautilus Wilder RSI on completed
@@ -83,13 +83,15 @@ adjustments for contract launches or incomplete history.
 - [BTC–ETH pairs and momentum](strategies/gate_portfolio.py) use the shared fifteen-minute
   signals and submit signed targets to a Rust Nautilus strategy. It checks the sizes of all
   legs before submission and confirms actual exposure after execution. A zero minimum on
-  archived decimal-enabled contracts selects a conservative one-contract minimum and step.
+  archived decimal-enabled contracts selects a conservative one-contract minimum and step
+  until the decimal size is verified.
 
 Both paths use the Rust `BacktestEngine`, simulated exchange, risk engine and portfolio.
 The synthetic book offers the instrument's maximum order size on each side. Each quote
 rounds the configured half-spread outward to a full tick. The default is 2 basis points
-per side. The independent stress run uses 15 basis points per side. Both pay the instrument's
-taker fee and settle funding against boundary marks. Drawdown uses every completed candle.
+per side. The independent stress run uses 15 basis points per side. Both use the same
+configured fee or contract taker rate and settle funding against boundary marks.
+Drawdown uses every completed candle.
 The chart uses hourly portfolio equity and the final account balance. Saved portfolio
 replays restore the requested start, first eligible open and configured half-spread.
 Read archived bar and funding counts from the report's `manifest`. The desk verifies the
@@ -295,9 +297,8 @@ It computes the metrics without charging fees again.
 
 ### Read historical inputs
 
-Use `request.history` inside the backtest. The worker opens `history.sqlite3` in the dashboard
-state directory. All strategies and scenarios running against that directory share the same
-public data. The following calls use the scenario window by default.
+Use `request.history` inside the backtest. Dashboard replays read only the shared
+[research database](../shared_data/README.md). These calls use the scenario window by default.
 
 ```python
 symbol = request.options["contract"]
@@ -306,53 +307,46 @@ bars = request.history.bars(symbol, "15m", start=request.start - 86400)
 settlements = request.history.settlements(symbol)
 ```
 
-- `contract` pins the first available Gate contract specification. The snapshot records one
-  set of terms for the study. It does not reconstruct historical fee schedules.
-- `bars` returns a dictionary of [MarketBar](portfolio.py) values by UTC opening second.
-  Intervals are `5m`, `15m`, `1h` and `4h`. The database retains five-minute observations.
-  A zero-volume observation or a separately verified quiet interval carries the last
-  contiguous close into all four prices with zero volume. A later price cannot seed
-  an earlier candle. Aggregation includes these flat intervals.
-- `settlements` maps scheduled UTC seconds to decimal `(rate, mark)` pairs. Both the
-  funding rate and the settlement mark must be available locally.
-- Both series accept optional `start` and `end` in UTC seconds. Warm-up may precede the
-  scenario. Reads cannot extend beyond its end or include an open candle.
+- `contract` reads the Gate specification from the local snapshot. Historical fees can
+  differ from the snapshot.
+- `bars` returns [MarketBar](execution.py) values by UTC opening second for `5m`, `15m`,
+  `1h` or `4h`. Aggregation requires every five-minute timestamp exactly once. A carried
+  close has zero activity. Use `synthetic` and `reported` in DuckDB to distinguish
+  carried prices from actual trades and identify missing exchange rows.
+- `settlements` maps UTC seconds to decimal `(rate, mark)` pairs. Both values must
+  be available locally. The reader aligns payments within 15 seconds of the hour to
+  that hour and preserves later payments in the first five-minute interval.
+- Both series accept optional `start` and `end` in UTC seconds. Warm-up may precede
+  the scenario. Reads cannot extend beyond its end or include an open candle.
 
-The backtest reader checks SQLite first and fills gaps from the read-only
-[archive](../shared_data/README.md). Dashboard replays never contact Gate through
-this reader. Studies using `market_data` start after every required contract has
-launched and had enough complete candles for warm-up. At an unresolved candle,
-funding rate or mark, the worker rebuilds the study through the last common
-complete interval. If warm-up or the first interval is incomplete, the error
-identifies the missing input. Repeating a run after repair uses the longer history.
-The `coverage` field records the requested dates, adjustments and flat candle count.
+The reader never fills a gap from SQLite, older study files or a network request.
+Studies using `market_data` need complete warm-up data after the latest launch and the
+snapshot start. A missing candle, rate or mark can shorten the study to the last
+complete interval. Missing inputs at the start stop the replay. The report records
+adjustments and the flat candle count under `coverage`.
 
 The target executor rejects a rebalance when a held or requested contract has
 zero volume. Unrelated quiet contracts still supply prices to the strategy.
-The `quiet_skips` count identifies these rejections. The final account close and
-drawdown stops use synthetic closing quotes, which may include a carried price.
+The `quiet_skips` count identifies these rejections. The `size_skips` count identifies
+proposals where one or more legs could not meet the contract size limits within
+10% of the target notional. The `balance_skips` count covers proposed entries with
+insufficient free cash after realizing losses or gains on exits and paying the
+book's trading fees. Unrealized gains on retained legs cannot fund new orders.
+Each check rejects the whole proposal and leaves existing positions in place.
+Exit-only proposals remain possible when cash runs low. A strategy can therefore
+have decisions and no trades.
+The final account close and drawdown stops use synthetic closing quotes, which may
+include a carried price. If older candles use a finer increment than the contract
+snapshot, the target executor keeps the observed prices and rounds the synthetic
+bid down and ask up to the snapshot tick after applying the half-spread.
 Selecting a common start from all symbols used later in a run can bias the
 evaluation period. It does not change a strategy's training dates.
 
-Run a separate public candle repair with UTC epoch seconds and an exclusive end.
-
-```bash
-python/.venv/bin/python -m gate_dashboard.repair_history \
-  --history-db "$HOME/.gate-dashboard/history.sqlite3" \
-  --start 1795999800 --end 1796004000 BERA_USDT
-```
-
-The repair checks available recent timestamps through Gate's public endpoint.
-It saves valid pages before requesting more. On HTTP 429 it stops, so the same
-command can resume later. For sparse files it checks the sum of five-minute
-volumes against independently stored complete Gate eight-hour totals. Verified
-absences live in `quiet_candles`, separately from observed `candles`. An unmatched
-total stays unresolved and may require Gate's one-minute archive. The endpoint's
-historical limit can return HTTP 400 even if the request rate is low.
-
-The report shows the number of inserted database records and public requests through
-this reader. Older plugins can still use `request.data_root` for frozen research files.
-Direct file reads and a plugin's own network requests bypass the reader.
+Use the [shared import and verification commands](../shared_data/README.md#import-and-refresh)
+to repair data and republish the catalogue. The standalone `repair_history` utility
+only updates separate legacy SQLite studies. Those files cannot repair dashboard replays.
+The report counts requests and inserts through the history reader. Plugins that read
+files or use their own network clients bypass this reader.
 
 ## Backtests and shadow runs
 
@@ -386,14 +380,34 @@ full trade ledger. Reopening an older report calculates missing risk metrics fro
 observations without rerunning the strategy or rewriting its history. The details explain
 unavailable values, including undefined Sharpe when daily volatility is zero.
 
+### Trading costs and active dates
+
+- **Trading fee per side (bp)** sets the commission on each fill in native studies and
+  compatible Gate target exports. A blank field uses the contract's stored taker rate.
+  Enter `0` to disable commission. The desk accepts 0 to 100 basis points in steps of 0.01.
+  At 5 bp, a 1,000 USDT entry and an equal exit cost 1 USDT in total.
+- **Synthetic half-spread (bp)** moves buys above and sells below the candle price.
+  At 2 bp per side the same round trip costs about 0.40 USDT in spread, before tick
+  rounding. The stress run changes the half-spread to 15 bp and repeats execution.
+- **Funding** uses the position held just before each settlement. A positive rate costs
+  longs and credits shorts. A negative rate reverses the cash flows. Expand a trade's
+  **Funding settlements** to see the time, fractional rate, mark and signed USDT amount.
+  The JSON includes these in each trade's `funding_postings`. The report distinguishes
+  available rate and mark pairs from actual postings, and shows paid and received totals.
+- **Active trading in Backtest** limits entries to the selected final period on exports
+  with this setting. Earlier cash days count toward annualized results. Use `all` for
+  the full eligible window. A one-year scenario with `14d` active measures a year with
+  only 14 days eligible for trading.
+
 ### Compare strategies
 
 In **Backtest**, choose a scenario and leave **All strategies** selected. **Run all** queues
 every loaded, validated variant that supports backtesting. As each variant finishes, the table
 shows its Sharpe ratio, annual volatility, drawdown, worst and best day, APY, win rate, and
-profit factor alongside the net result and trade count. Select a row to review the full report.
+profit factor alongside net P&L, trading fees, signed funding and trade count.
+Select a row to review the full report.
 
-- **Shared settings** sets the drawdown stop, decision interval, initial equity and cost
+- **Shared settings** sets the drawdown stop, decision interval, initial equity, fee and spread
   for compatible strategies. Each interval shows how many variants support it. For example,
   selecting `8h` leaves a daily-only strategy on its own schedule.
 - **More shared settings** groups compatible fields such as positions per side and sizing.
@@ -415,6 +429,8 @@ The comparison endpoint accepts `POST /api/backtest/all?scenario=1y` with an opt
 object mapping variant IDs to parameter dictionaries. Use strings for parameter values.
 Shared `option.<key>` query values apply to every variant declaring the key and must be valid
 for each unless overridden in the body. The browser resolves mixed schedules per variant.
+For example, `option.trading_fee_bp=3.25` applies 3.25 bp per fill. The body
+`{"pairs":{"trading_fee_bp":"0"}}` overrides that fee for the pairs strategy.
 The server validates all settings before starting the queue.
 
 The worker runs one strategy at a time. Select a completed row or use **Show details for**

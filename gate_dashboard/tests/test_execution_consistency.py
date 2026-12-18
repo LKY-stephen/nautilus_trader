@@ -2,19 +2,23 @@
 
 import asyncio
 import gzip
+import hashlib
+import inspect
 import os
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from gate_dashboard import engine
-from gate_dashboard.backtest_worker import _report
+from gate_dashboard.allocation_replay import backtest_plugin
+from gate_dashboard.backtest_worker import _replay, _report
 from gate_dashboard.execution import (
     DAY,
     HOUR,
@@ -34,15 +38,21 @@ from gate_dashboard.native_catalog import (
     write_catalog,
 )
 from gate_dashboard.nautilus_execution import GateExecutionClient
+from gate_dashboard.performance import performance
 from gate_dashboard.portfolio import replay_catalog
 from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import SCENARIOS
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
 from gate_dashboard.strategies.gate_portfolio import build_strategy
-from gate_dashboard.strategy_imports import BacktestRequest, StrategyRegistry
+from gate_dashboard.strategy_imports import (
+    BacktestRequest,
+    StrategyParameter,
+    StrategyRegistry,
+)
 from gate_dashboard.testnet_journal import OrderJournal
 from gate_dashboard.tests.test_research_worker import ProcessFixture
+from gate_dashboard.tests.test_strategy_imports import example
 
 D = Decimal
 BTC = "BTC_USDT"
@@ -164,6 +174,70 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(D(result["curve"][-1]["c"]), 998)
         self.assertEqual(result["position_snapshots"][-1]["positions"], [])
 
+    def test_fee_override_is_pinned_for_both_runs_and_preserves_signed_funding(
+        self,
+    ) -> None:
+        spec = Contract.parse({**self.spec, "taker_fee_rate": "0.00075"})
+        flat = MarketBar(D(100), D(100), D(100), D(100), D(1))
+        bars = dict.fromkeys(range(0, 4 * HOUR, HOUR), flat)
+        funding = {
+            HOUR: (D("0.1"), D(100)),
+            2 * HOUR: (D("0.002"), D(110)),
+            3 * HOUR: (D("-0.001"), D(80)),
+        }
+        actions = {HOUR: Signal({BTC: D(520)}, "Entry"), 3 * HOUR: Signal({}, "Exit")}
+        study = TargetStudy(
+            {BTC: (spec, bars, funding)},
+            lambda: ScheduledDecisions(actions),
+            step=HOUR,
+            warmup=HOUR,
+        )
+
+        catalogs = set()
+        for fee_bp, fee in [(None, "0.75"), ("0", "0"), ("3.25", "0.325")]:
+            with self.subTest(fee_bp=fee_bp):
+                options = {"slippage_bp": "0"}
+                if fee_bp is not None:
+                    options["trading_fee_bp"] = fee_bp
+
+                request = BacktestRequest(
+                    "example", "cli", HOUR, 4 * HOUR, options, self.root
+                )
+                result = _report(
+                    engine.targets(request, self.root, study), request, "Example"
+                )
+                catalogs.add(result["catalog_id"])
+                _, data, _ = load_catalog(
+                    self.root / result["catalog_id"], (BTC,), HOUR
+                )
+                self.assertEqual(data[BTC][0].taker, D(fee) / 1000)
+                self.assertEqual(data[BTC][2], funding)
+                self.assertEqual(result["commission"], D(fee))
+                self.assertEqual(result["net"], D("-0.70") - D(fee))
+                self.assertEqual(D(result["stress_net"]), D("-2.20") - D(fee))
+                self.assertEqual(result["funding_observations"], 3)
+                self.assertEqual(result["funding_postings"], 2)
+                self.assertEqual(D(result["funding_paid"]), D("1.10"))
+                self.assertEqual(D(result["funding_received"]), D("0.40"))
+                self.assertEqual(result["funding"], D("-0.70"))
+                comparison = performance(result)
+                self.assertEqual(comparison["commission"], D(fee))
+                self.assertEqual(comparison["funding"], D("-0.70"))
+                (trade,) = result["trades"]
+                self.assertEqual(
+                    [
+                        (p["t"], p["rate"], p["mark"], D(p["amount"]))
+                        for p in trade["funding_postings"]
+                    ],
+                    [
+                        (2 * HOUR, "0.002", "110", D("-1.10")),
+                        (3 * HOUR, "-0.001", "80", D("0.40")),
+                    ],
+                )
+
+        self.assertEqual(len(catalogs), 3)
+        self.assertEqual(study.data[BTC][0].taker, D("0.00075"))
+
     def test_pair_waits_for_both_opens_and_settles_before_exit(self):
         spec = Contract.parse({**self.spec, "taker_fee_rate": "0.00075"})
         bars = dict.fromkeys(range(0, 4 * STEP, STEP), MarketBar(D(100), D(100)))
@@ -189,6 +263,46 @@ class TestReplay(unittest.TestCase):
         self.assertEqual((eth["symbol"], D(eth["funding"])), (ETH, D(0)))
         self.assertEqual(D(btc["fee"]) + D(eth["fee"]), D(3))
         self.assertEqual(D(btc["net"]) + D(eth["net"]), D(-5))
+
+    def test_rebalance_cannot_spend_unrealized_profit_on_a_retained_leg(self):
+        spec = Contract.parse(self.spec)
+        bars = dict.fromkeys(range(0, 4 * STEP, STEP), MarketBar(D(100), D(100)))
+        bars[2 * STEP] = MarketBar(D(85), D(85))
+        actions = {
+            STEP: Signal({BTC: D(1000), ETH: D(-1000)}, "Entry"),
+            # The loss on BTC exceeds the cash balance. ETH's gain is unrealized.
+            2 * STEP: Signal({BTC: D(-850), ETH: D(-850)}, "Replace"),
+            3 * STEP: Signal({}, "Exit"),
+        }
+        study = TargetStudy(
+            {BTC: (spec, bars, {}), ETH: (spec, bars, {})},
+            lambda: ScheduledDecisions(actions),
+            warmup=STEP,
+            capital=D(100),
+        )
+        raw = replay_targets(study, STEP, 4 * STEP, D(0))
+        self.assertEqual((raw["skipped"], raw["balance_skips"]), (1, 1))
+        self.assertNotIn("size_skips", raw)
+        self.assertEqual(
+            [row["t"] for row in raw["position_snapshots"]], [STEP, 3 * STEP]
+        )
+        self.assertEqual([row["reason"] for row in raw["trades"]], ["Exit", "Exit"])
+        self.assertEqual(D(raw["curve"][-1]["c"]), D(100))
+
+    def test_entry_requires_cash_for_commissions_on_the_whole_book(self):
+        spec = Contract.parse({**self.spec, "taker_fee_rate": "0.001"})
+        bars = dict.fromkeys((0, STEP), MarketBar(D(100), D(100)))
+        actions = {STEP: Signal({BTC: D(1000), ETH: D(-1000)}, "Entry")}
+        study = TargetStudy(
+            {BTC: (spec, bars, {}), ETH: (spec, bars, {})},
+            lambda: ScheduledDecisions(actions),
+            warmup=STEP,
+            capital=D("1.50"),
+        )
+        raw = replay_targets(study, STEP, 2 * STEP, D(0))
+        self.assertEqual(raw["balance_skips"], 1)
+        self.assertEqual(raw["trades"], [])
+        self.assertEqual(D(raw["curve"][-1]["c"]), D("1.50"))
 
     def test_depletion_blocks_every_later_entry_and_reconciles_the_report(self):
         spec = Contract.parse(self.spec)
@@ -240,6 +354,7 @@ class TestReplay(unittest.TestCase):
         )
         result = engine.targets(request, self.root, study)
         self.assertEqual(result["skipped"], 1)
+        self.assertEqual(result["size_skips"], 1)
         self.assertEqual(
             observations[:3],
             [
@@ -389,6 +504,65 @@ class TestReplay(unittest.TestCase):
 
 
 class TestTargetPlugin(unittest.TestCase):
+    def test_original_target_export_keeps_desk_fee_out_of_its_strategy_settings(
+        self,
+    ) -> None:
+        def backtest(request: BacktestRequest) -> dict:
+            raise AssertionError("The original wrapper cannot handle desk fees")
+
+        def study(request: BacktestRequest) -> TargetStudy:
+            self.assertNotIn("trading_fee_bp", request.options)
+            self.assertEqual(request.start, DAY)
+            spec = Contract(D(1), D(1), D(100), D("0.001"), D("0.01"))
+            flat = MarketBar(D(100), D(100), D(100), D(100), D(1))
+            bars = dict.fromkeys(range(DAY - STEP, request.end, STEP), flat)
+            actions = {DAY: Signal({BTC: D(520)}, "Entry")}
+            return TargetStudy(
+                {BTC: (spec, bars, {DAY + STEP: (D("-0.002"), D(100))})},
+                lambda: ScheduledDecisions(actions),
+                warmup=STEP,
+            )
+
+        fields = {
+            key: StrategyParameter(label=key, kind="text", default=value)
+            for key, value in {
+                "capital_usdt": "10000",
+                "backtest_window": "all",
+            }.items()
+        }
+        fields["slippage_bp"] = build_strategy().parameters["slippage_bp"]
+        original = replace(example(), backtest=backtest, parameters=fields)
+        self.assertIs(backtest_plugin(original), original)
+        end = DAY + 2 * STEP
+        digest = hashlib.sha256(
+            inspect.getsource(backtest).rstrip().encode()
+        ).hexdigest()
+        with (
+            patch("gate_dashboard.target_export._TRADED_ONLY", digest),
+            patch.dict(
+                backtest.__globals__,
+                backtest=backtest,
+                study=study,
+                FIRST=DAY,
+                END=end,
+                delay_for=lambda key: STEP,
+                policy_for=lambda key: {},
+            ),
+        ):
+            adapted = backtest_plugin(original)
+            options = adapted.resolve_options(
+                {"trading_fee_bp": "4", "slippage_bp": "0"}
+            )
+            request = BacktestRequest("demo", "fixture", 0, end, options, Path())
+            result = _report(_replay(adapted, request, Path()), request, "Example")
+
+        self.assertNotIn("trading_fee_bp", original.parameters)
+        self.assertEqual(result["options"]["trading_fee_bp"], "4")
+        self.assertEqual(result["taker_rates"], {BTC: "0.0004"})
+        self.assertEqual(result["commission"], D("0.4"))
+        self.assertEqual(result["funding"], D(1))
+        self.assertEqual(result["net"], D("0.6"))
+
     def test_old_portfolio_upload_uses_the_bundled_target_study(self):
         source = """from gate_dashboard.strategy_imports import StrategyPlugin
 from gate_dashboard.portfolio import LABELS

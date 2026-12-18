@@ -332,6 +332,30 @@ mod tests {
     }
 
     #[rstest]
+    #[case("100.01", "0", "100.0", "100.1")]
+    #[case("100.01", "0.0002", "99.9", "100.1")]
+    #[case("100.09", "0.0002", "100.0", "100.2")]
+    fn test_historical_prices_between_current_ticks(
+        contract: CryptoPerpetual,
+        #[case] mid: &str,
+        #[case] slip: &str,
+        #[case] bid: &str,
+        #[case] ask: &str,
+    ) {
+        let quote = venue::historical_quote(
+            &contract,
+            Price::from(mid),
+            Decimal::from_str_exact(slip).unwrap(),
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(quote.bid_price, Price::from(bid));
+        assert_eq!(quote.ask_price, Price::from(ask));
+        assert!(venue::historical_quote(&contract, Price::from("0.01"), Decimal::ZERO, 1).is_err());
+    }
+
+    #[rstest]
     fn test_spread_rounds_outward(contract: CryptoPerpetual) {
         let quote = venue::quote(&contract, Price::from("100.0"), Decimal::new(2, 4), 1).unwrap();
         assert_eq!(quote.ask_price, Price::from("100.1"));

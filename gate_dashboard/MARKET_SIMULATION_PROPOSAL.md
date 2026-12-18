@@ -1,260 +1,255 @@
-# Proposal for Yearlong Market Simulations
+# Proposal for RL Market Simulation and Strategy Comparison
 
-**Status** — Proposal for review. The annual acceptance test has not been run.
+**Status** - The [simulation benchmark](SIMULATION_BENCHMARK.md) and its
+[offline scorer](simulation_benchmark.py) are available. The reinforcement learning (RL)
+simulator is proposed. The 2025 calibration and 2026 comparison have not run.
 
-A 28-day strategy has only 13 scheduled resets in the desk's last archived year. Running the same
-strategy on 10,000 simulated years gives researchers 130,000 scheduled resets while preserving
-its calendar, lookbacks and execution delays. For each target, at least 1,000 of those years must
-match the observed market closely enough for the intended orders.
+Where does a strategy's 2026 backtest fall among **100 alternative markets**? Train an RL
+policy to generate synchronized Gate and Binance market data. Calibrate the simulator against
+2025 observations until it meets the market requirements. Freeze it, then run the same trading
+strategy once on historical 2026 data and once on each simulated path.
 
-**Recommendation** — Start with a synchronized market simulation for Gate perpetuals and their
-Binance signals. Compare a simple historical resampling method with one that models changing
-volatility and liquidity. Validate the generated market independently of strategy returns. Only
-then use the results to judge which weaknesses deserve investigation in forward shadow runs.
+The report is a reference for researchers. A high volume rank might reflect frequent signals,
+more executable orders or unusually high prices. Show the evidence for those explanations
+alongside the rank. A percentile alone cannot establish robustness or future profitability.
 
-## What counts as a round
+## What the researcher sees
 
-The requested unit is **one continuous year**. A seed identifies one market shared by all legs,
-venues and strategy variants. Initialize once from information available before the year starts.
-Carry the generated prices, books, features, pending orders, balances, positions, funding and risk
-state through the final timestamp. Never restart at a decision or correct a path with actual prices
-from inside the test year. A stop can put the strategy in cash. The market still runs for the year.
+The first comparison uses **average daily strategy trading volume** in USDT. Call the historical
+value `X` and the simulated values `V_1` through `V_100`. Each run contributes one value.
 
-Use the desk's [fixed one-year scenario](scenarios.py), in UTC with an exclusive end.
+For example, suppose the historical backtest traded 34,700 USDT in 347 days. The following
+numbers illustrate the report layout.
 
-| Phase          | Proposed boundary                    | Permitted use                                                                         |
-| -------------- | ------------------------------------ | ------------------------------------------------------------------------------------- |
-| Development    | Before 2025-12-14 00:00              | Fit and select generators, estimate scales, choose tolerances and warm up strategies. |
-| Evaluation     | 2025-12-14 00:00 to 2026-12-14 00:00 | Compare complete generated years with the same 365 observed days.                     |
-| Forward shadow | After the archived evaluation        | Check feed delays, account reconciliation and live fill assumptions.                  |
+| Metric              | Historical X | Simulated median | 5th to 95th percentiles | Below X | Equal to X | Above X |
+| ------------------- | -----------: | ---------------: | ----------------------: | ------: | ---------: | ------: |
+| Daily volume (USDT) | 100          | 80               | 0 to 140                | 84      | 4          | 12      |
 
-Training must precede 2026. The last 18 days of 2025 are already in the desk's test window, so
-exclude them from fitting. Filter by both event time and when an observation became available.
-Exclude training blocks, forward labels, model fits and membership files that cross the cutoff.
-Use earlier rolling one-year validation windows where history permits. Record short histories
-explicitly. This historical year has already informed strategy selection and exploratory data
-checks. It can measure reconstruction quality, but it cannot establish prospective profitability.
+Here the historical strategy traded 25% more than the simulated median. Its volume ranks at
+the 86th percentile when each tie counts half. Check whether the high volume coincided with
+more accepted rebalances, larger positions or fewer rejections. Then compare returns and
+drawdowns on the same paths to see how the strategy performed when it traded less.
 
-I propose **N = 10,000** with a fixed seed list and no early stopping. Reuse the same years
-for paired strategy comparisons. Start accounts flat after warming the signal models, just
-as the historical desk does. Report actual decisions, changed targets and fills separately.
-The number of independent observed test years is still one.
+Display a histogram with a vertical marker at `X`. Include the 100 individual values,
+seed IDs, mean, median, 5th, 25th, 75th and 95th percentiles, and counts below, equal to and
+above `X`. Link each value to its orders, fills and equity curve.
 
-## Which targets need coverage
+## Data boundaries
 
-A target is a venue and instrument together with the strategy's observation schedule, execution
-delay, order types and size range. A portfolio also needs a joint test across its legs. Freeze
-these requirements before generating paths. Use actual historical holdings only to audit
-coverage. Selecting future constituents from the test ledger would leak the answer.
+Use UTC and half-open intervals `[start, end)`. Check both event time and when the observation
+became available. Apply the same cutoff to labels, fitted transforms and instrument membership.
 
-The sibling `TestStrategy` checkout contains the strategy sources and research ledgers. I counted
-distinct Gate contracts in the archived year. The last column counts contracts for which the
-[local candle archive](../shared_data/README.md) had no positive-volume five-minute bar completed
-strictly before the cutoff. Even a complete candle history would still require a separate book audit.
+| Phase                      | Window                                 | Permitted use                                                                                                                             |
+| -------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| RL training                | Before 2024-01-01                      | Fit policy weights, feature transforms and reward scales. Keep earlier chronological splits for model development.                        |
+| Initialization             | 2024-01-01 to 2025-01-01               | Proposed use of 2024 is limited to the history needed to initialize the 2025 simulation. Exclude it from training and calibration scores. |
+| Estimation and calibration | 2025-01-01 to 2026-01-01               | Compare generated markets with 2025, estimate calibration parameters and repeat until the requirements pass.                              |
+| Reference comparison       | 2026-01-01 to the common exclusive end | Measure the historical strategy and its 100 simulated counterparts. Keep 2026 outcomes out of simulator fitting and selection.            |
 
-| Strategy              | Default interval | Scheduled resets | Contracts | No earlier traded bar |
-| --------------------- | ---------------- | ---------------- | --------- | --------------------- |
-| BG04213               | 7 days           | 52               | 233       | 29                    |
-| BG00355               | 7 days           | 52               | 306       | 30                    |
-| BG05767               | 7 days           | 52               | 262       | 28                    |
-| BG06019               | 7 days           | 52               | 305       | 38                    |
-| BG08137               | 7 days           | 52               | 197       | 26                    |
-| BG08541               | 14 days          | 26               | 177       | 26                    |
-| BG08811               | 14 days          | 26               | 172       | 26                    |
-| BG06472               | 14 days          | 26               | 178       | 15                    |
-| BG06226               | 14 days          | 26               | 227       | 22                    |
-| BG07380               | 28 days          | 13               | 137       | 14                    |
-| Equal weight          | 28 days          | 13               | 313       | 28                    |
-| Inverse downside risk | 28 days          | 13               | 313       | 28                    |
-| Dynamic RL            | 7 days           | 52               | 130       | 7                     |
+The [desk calendar](scenarios.py) currently ends at 2026-12-14 00:00 UTC. Request an explicit
+2026 window of **347 days** through December 13. The existing `1y` preset starts on 2025-12-14
+and overlaps calibration. Once the complete year is available, use 2027-01-01 as the exclusive
+end and rerun all 101 accounts for 365 days. If missing inputs shorten the historical backtest,
+report the gap and rerun every account over the same complete UTC days. Label shorter comparisons
+with their actual dates.
 
-The ten baskets proposed 7,540 legs across 391 contracts. The allocators' underlying order
-ledgers add 30 more distinct contracts. **50 of the 421** lack even the earlier traded bar in
-this archive. Those counts are a lower bound on data work. Report new listings, missing feeds
-and incomplete histories separately. A model borrowed from similar contracts can support a
-labeled stress experiment. It cannot establish the missing contract's historical accuracy.
+Initialize the 2026 paths from the same information available just before January 1, including
+the required lookbacks and last known market state. After initialization, each path evolves
+from its own history. Keep the 2026 historical tape in the reference backtest. Only the report
+combines historical and simulated strategy results.
 
-For reproduction, filter `research/binance_gate_screen/results/targets.csv.gz` by `date` and
-group `gate_contract` by `id`. For allocations, filter `window_utc_s` in `combined_orders.csv.gz`,
-`equal_orders.csv.gz` and `rl_orders.csv.gz` under `research/altcoins/liquidity/results/`. Append `_USDT` to
-`contract`. These are underlying demand records from the capacity study. Check the schedule
-against `strategies/README.md`, `BINANCE_GATE.md` and `NAUTILUS_ALLOCATIONS.md`. The baskets
-anchor on 2024-12-14 and allocations on 2025-01-01. Neither calendar resets at the test boundary.
+## What the RL policy learns
 
-### What the existing studies can supply
+The policy generates a market. The strategy under review keeps its own rules, parameters and
+any fitted trading policy. Its positions, profits and trading volume never enter the simulator's
+reward. This keeps a comparison with `X` meaningful even for a strategy that uses RL itself.
 
-- **Binance–Gate baskets** need up to 103 completed daily rows to warm all ten. Recompute the
-  ranked universe from Binance close, low, quote and taker-buy turnover, Gate turnover, trade
-  count, last trade and dated eligibility. Freeze targets at midnight before execution at 00:05.
-  Check 00:15 separately. The exported rankings, future fills and net returns cannot drive a new path.
-- **Allocators** need 366 days of context, three underlying net return streams, liquidity flags
-  and, for RL, eight market features delayed by 24 hours. Rebuild the sleeves and liquidity
-  filters from each simulated market. Supply the existing `AltcoinAllocationDay` events and
-  preserve the frozen policy. Resampling sleeve returns alone can test allocation logic only.
-- **Hourly pairs and cross-market research** need separate profiles. Preserve the five-minute
-  pair delay, both legs and any hedge timeouts. Option-driven BTC/ETH rules need synchronized
-  surfaces, strikes, expiry and funding clocks. Dated contracts need rolls and settlement.
-  The cross-market funding controls also use Binance, BNB and LTC. Audit those venue-specific
-  targets separately from the 421 Gate contracts above. A policy selected using 2026 outcomes
-  must be refit and selected on earlier data for this test or labeled exploratory.
-  Do not claim depth validation for price-only products or passive execution without order flow.
+A proposed first implementation uses a stochastic actor-critic policy.
 
-The [history reader](history.py) and [catalog writer](native_catalog.py) already cover candles,
-contract terms, rates and marks. [Tape replay](shadow_replay.py) can check recorded decisions and
-matching. A new market requires recomputing the decisions. The cross-market study's
-`confidence/depth.py` already walks displayed levels. Its depth manifest has BTC and ETH files
-for 362 of the 365 test days per instrument, with November 7–9 missing. File presence alone
-does not certify freshness, adequate size or a valid book at order arrival.
+1. **Observe the market.** Build the state from past returns, volatility, cross-venue basis,
+   turnover, taker flow, funding, liquidity, contract status and the UTC clock. Include shared
+   market and sector conditions so the policy can move related instruments together.
+1. **Sample the next interval.** The actor draws joint price, activity and liquidity changes
+   for all venues and legs. A transition model applies ticks, lot sizes, contract multipliers,
+   price and volume constraints, publication delays and settlement schedules. Derive the bars
+   and signal inputs from the same events. Keep bids below asks and cumulative depth monotone.
+1. **Score training episodes.** Compare groups of generated windows with comparable pre-2024
+   windows. Reward agreement in return and turnover distributions, volatility persistence,
+   co-movement, joint losses, basis and funding. Penalize invalid states and loss of diversity.
+   Include execution costs at fixed probe sizes where historical books support the comparison.
+1. **Update the policy.** Use the critic's estimate of future reward to update the actor on
+   training rollouts. Select candidate checkpoints using pre-2024 data. Keep the trained weights
+   fixed during calibration and the reference runs.
 
-## Why copying old books is insufficient
+One seed drives every instrument and venue on a continuous path. Preserve the strategy's
+calendar phase, feature lags, orders, inventory, balances, funding and risk state between
+decisions. Never restart a path at a rebalance or correct it using later observed prices.
 
-I checked a simple bound using Gate's [public hourly order books](https://download.gatedata.org/futures_usdt/orderbooks/202412/SOL_USDT-2024121400.csv.gz).
-For each symbol I compared 53 Saturday opening images from 2024-12-14 through 2025-12-13
-with the 48 available openings out of 52 test Saturdays. January 31, October 24, October 31
-and November 7 returned HTTP 404 for all four symbols. These are midnight images, five minutes
-before the basket execution time.
+## Calibrate the simulator against 2025
 
-To reproduce this check, use `futures_usdt/orderbooks/YYYYMM/SYMBOL-YYYYMMDD00.csv.gz`
-with the full Gate name. Sum contracts across the best ten levels of the initial `set` image
-on each side, taking positive quantities as bids and absolute negative quantities as asks.
-Count a test date if **any** earlier image for that symbol matches both sums within 25% of
-their observed values. Ignore prices and give each date the best possible historical choice.
+Before the first iteration, record each target's instruments, venues, decision and arrival
+times, order types and sizes. Probe both sides at small, typical and maximum intended sizes
+even when the strategy would stay in cash. Specify every signal field, tolerance and required
+data source. Freeze the requirements, scoring code and calibration seeds together. Preserve
+the evidence for the [five bias checks](SIMULATION_BENCHMARK.md#bias-review). Report a
+missing or failed check even when every numerical tolerance passes.
 
-| Instrument | Test openings with any compatible earlier book | Compatible pairs out of 2,544 |
-| ---------- | ---------------------------------------------- | ----------------------------- |
-| BTC_USDT   | 31 of 48                                       | 44                            |
-| ETH_USDT   | 33 of 48                                       | 60                            |
-| SOL_USDT   | 5 of 48                                        | 9                             |
-| XRP_USDT   | 12 of 48                                       | 33                            |
+For a candle-based study, check the market inputs and order sizing under the desk's synthetic
+quotes. A study of executable liquidity also requires the depth and fill checks below. Identify
+the scope before calibration and keep it fixed if any required field proves unavailable.
 
-Even choosing with hindsight, copying raw sizes cannot match 80% of those weekly checkpoints
-for any of the four under this tolerance. This bounds one simple method at midnight. It gives
-no annual hit rate or execution-time fill evidence. It motivates modeling the quantity on each
-side conditional on current liquidity and price. The 25% tolerance is a proposal for review.
+### Calibration loop
 
-## How to generate a year
+1. Generate a batch of continuous 2025 markets from the January 1 starting state. Use the same
+   seeds across candidate settings to make the effect of each change measurable. The proposed
+   batch size is 100. Keep calibration seeds separate from the 100 reference seeds.
+1. Measure the gaps below by instrument, liquidity regime and portfolio. Record failed fields,
+   unsupported targets and the number of invalid paths. Keep each iteration's settings and scores.
+1. Estimate adjustments to volatility, turnover, spread, depth and funding scales from the 2025
+   discrepancies. Apply them to the generator's conditional distributions and repeat the batch.
+   Changes to the RL policy require a new training run using only pre-2024 data.
+1. Once all applicable requirements pass, repeat the checks on a separate, prespecified batch
+   of seeds. If confirmation fails, resume calibration and record the failure. After both
+   batches pass, freeze the policy, calibration parameters, data versions, scoring rules and
+   seed lists before computing `X`. The second batch checks sensitivity to random draws.
+   Both batches use the same historical year for calibration.
 
-1. **Build one clock and one panel.** Align dated instrument definitions, listing status,
-   cross-venue mappings and contract multipliers. Keep exchange time and receipt time. Collect
-   snapshots plus ordered updates around decisions, arrival, retry, stop and liquidation times.
-   Track sequence gaps and stale books. Missing observations stay unknown. Five-minute volume
-   cannot supply displayed liquidity.
-1. **Establish a baseline.** Resample contiguous training blocks with replacement, drawing one
-   calendar index for the entire panel. Apply returns to simulated prices and translate book
-   ladders by whole ticks. Carry inventory and orders over block boundaries. Compare 7-, 14-
-   and 28-day blocks in development. Truncate only the final block at the year boundary.
-   This adapts [Künsch's block bootstrap](https://doi.org/10.1214/aos/1176347265) for joint
-   scenarios. It assumes the sampled relationships persist, which the validation must test.
-1. **Fit a conditional alternative.** Estimate market, sector and contract returns from
-   prior data. Model volatility, cross-venue basis, funding, turnover, spread in ticks, imbalance
-   and cumulative depth by side. Estimate typical depth in quote currency by instrument, time
-   of week and liquidity regime. For each block, find historical starts with similar trailing
-   volatility, spreads and turnover. Draw from those starts using the same dates for every leg.
-   For example, a bid side 60% as deep as usual in the source block contributes 60% of the
-   simulated state's typical bid depth. Convert that notional to contracts at the simulated price
-   and multiplier. Reconstruct nonnegative incremental sizes from increasing cumulative depths.
-   Reject crossed or off-grid books. Every update uses only the simulated past.
-1. **Generate execution events.** Produce book updates and trades at the resolution required
-   by each order model. Derive bars and features from the same stream. Apply availability
-   delays, scheduled funding on the contemporaneous mark, fees, lot limits and partial fills.
-   Consume liquidity once across concurrent orders. Reserve independent stress runs for market
-   impact beyond observed size, outages, delayed hedges and liquidity withdrawals.
-1. **Freeze before scoring.** Choose the method using earlier data only. Record data hashes,
-   feature lags, regime definitions, block lengths, seed list, tolerances, software version,
-   strategy settings and unavailable targets. Report distinct donor blocks, duplicated paths
-   and concentration by regime. No searching for favorable seeds or tuning on the final year.
+If a requirement remains unmet, record the mismatch and continue model or data work. Never
+relax a threshold, select favorable paths or use 2026 observations to force a pass.
 
-## How to decide whether a year is close
+### Market and execution checks
 
-The fixed acceptance rule is **at least 10% of N complete years per target**. The following
-numerical tolerances and checkpoint rules are proposed defaults for review. Before scoring,
-check them against each strategy's smallest material change in order size, execution cost or
-risk decision using development data. Freeze a written profile for each strategy and venue.
+For each required statistic, compute the same summary on each path and on the 2025 tape.
+Compare the median simulated summary with the observed summary. Each applicable measure
+must meet its tolerance. The table proposes starting values for review. Set stricter limits
+in advance where a smaller difference could change an order or risk decision.
 
-Compare corresponding UTC timestamps throughout the year. Use a fixed schedule of valuation
-and execution probes, including both sides and small, typical and maximum intended sizes,
-independent of whether the strategy chose to trade. This keeps a strategy from improving the
-score by staying in cash. Use relative error against the absolute observed value for positive
-quantities and prices. For a true zero require an exact zero. One basis point (bp) is 0.01%.
+| Measure                | 2025 comparison                                                                                                        | Proposed tolerance                                                                         |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Returns and volatility | 5th, 50th and 95th percentiles of daily log returns and median daily realized volatility                               | 0.01 for log returns and 20% relative error for volatility.                                |
+| Persistence            | Autocorrelation of five-minute log returns and squared log returns at a 30-minute lag                                  | 0.10 for each correlation.                                                                 |
+| Volume pattern         | Daily volume and realized volatility correlation, and share of contract volume in each UTC hour                        | 0.10 for correlation and 1 percentage point per hourly share.                              |
+| Trading activity       | Median and 95th percentile of daily exchange turnover, median taker-buy share and active five-minute intervals per day | 25% for turnover, 5 percentage points for share and 12 intervals for activity.             |
+| Dependence             | Pairwise daily return correlation and frequency of concurrent losses below fixed training thresholds                   | 0.10 for correlation and 2 percentage points for joint frequency.                          |
+| Basis and funding      | Median and 95th percentile of cross-venue premium and funding per payment                                              | 10 basis points for premium and 1 basis point for funding. Require exact settlement times. |
+| Displayed liquidity    | Median and 95th percentile of spread and cumulative depth on each side at levels 1, 5 and 10                           | One tick for spread and 25% for depth.                                                     |
+| Execution probes       | Full, partial and unavailable frequencies, median filled fraction and 95th percentile slippage per side and size       | 5 percentage points for frequencies and fraction, two ticks for slippage.                  |
 
-| Test              | Proposed rule at each required checkpoint                                                                                                                                            |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Prices            | Best bid, best ask and required marks each within 5% of their observed level.                                                                                                        |
-| Spread and depth  | Spread within one tick. Cumulative bid and ask size each within 25% at the required levels, initially 1, 5 and 10.                                                                   |
-| Execution         | Same full, partial or unavailable outcome, filled fraction within 5 percentage points, and volume-weighted slippage from the touch within one tick.                                  |
-| Funding and terms | Correct settlement times, rate within 1 bp per payment and exact contract rules.                                                                                                     |
-| Strategy inputs   | Same availability and eligibility flags. Score each required numeric signal input against a predeclared tolerance in its own units. An unspecified required field blocks acceptance. |
+Use absolute observed values as denominators for relative errors. Require an exact zero for
+a zero reference in a relative test. A missing record is unknown. A confirmed empty book is
+an observation. Missing required evidence makes that target unscorable. Check the diversity
+of paths, extreme moves and persistence of quiet and volatile periods alongside these summaries.
 
-For the basket pilot, test turnover within 25%, taker-buy share within five percentage points,
-active five-minute intervals within 12 per day and the cross-venue premium within 10 bp.
-Use stricter price limits where a strategy depends on a smaller price difference. Preserve
-the actual feature lag and check whether the same threshold decisions would be triggered.
+### Historical path check
 
-A checkpoint passes only if all applicable tests pass together. Require at least **80% of
-checkpoints in each required group** over the year, separately for valuations, signals,
-execution and settlements. For 13 execution dates this means at least 11 joint matches.
-Require the final price within 5%, maximum price drawdown within five percentage points and
-the 95th percentile of executable slippage within two ticks per side. Report worst gaps and
-the dates of failures. Treat a confirmed empty book as an observed state. An absent record is
-a data gap. Missing required market evidence makes the affected result **unscorable**.
+Keep the earlier 10% match requirement in **2025 calibration only**. With a 100-path batch,
+at least 10 paths must pass for each target. For a portfolio, at least 10 of the same paths
+must pass across all required legs. Invalid or incomplete paths earn no matches. Preserve
+the original denominator and repair missing evidence before accepting a batch.
 
-Count each generated year once. An invalid or incomplete generated year counts as a miss and
-stays in the denominator. A target passes at `hits >= ceil(N / 10)`, or 1,000 of 10,000.
-Report each target's count and the number of years in which all required portfolio legs
-passed together. Require that joint count to clear the same threshold before certifying a
-multi-leg strategy environment. Never pool hits across symbols, legs, timestamps or seeds.
+At corresponding UTC checkpoints, require prices and marks within 5%, funding within one
+basis point and exact contract rules. Where books are required, test both bid and ask, spread
+within one tick and depth within 25%. Require the same fill category, filled fraction within
+five percentage points and slippage within one tick. Check availability, eligibility and the
+declared signal tolerances together. A checkpoint passes when all applicable tests pass.
 
-Report Monte Carlo uncertainty, per-regime errors and performance against the baseline.
-At 10% with 10,000 independent draws the sampling standard error is about 0.3 percentage
-points, conditional on this history and fitted model. More draws reduce simulation noise.
-They do not add independent market years. Check the whole ensemble for collapsed diversity,
-spread, volume, imbalance, tail moves and cross-asset dependence, following the types of
-diagnostics in [LOB-Bench](https://proceedings.mlr.press/v267/nagy25a.html). A broad portfolio
-may rarely follow the realized year this closely. If the test fails, publish the miss rate and
-the fields that caused it. Do not relax tolerances or substitute distributional similarity
-after inspecting results. Reserve another unseen interval for any revised model.
+Require 80% of checkpoints in each group of valuations, signals, executions and settlements.
+For 13 scheduled executions that requires 11 matches. Also require final price within 5%,
+maximum price drawdown within five percentage points and 95th percentile slippage within
+two ticks per side. This check can be hard to satisfy for a diverse market. Report its
+failures separately from distribution errors. It never selects which 2026 paths to retain.
 
-## Proposed Rust boundary and review sequence
+## Compare the same strategy across 101 accounts
 
-Add a Rust `market_scenarios` module to the desk's proposed downstream backtest worker under
-`gate_dashboard/`, consistent with the [project scope](../ROADMAP.md#open-source-scope).
-Keep Gate archive parsing, model fitting and orchestration there. The existing
-[simulation module interface](../docs/concepts/backtesting/simulation-modules.md) processes
-exchange snapshots and account adjustments. Supply generated data through
-[BacktestEngine::add_data](../crates/backtest/src/engine.rs) or a versioned replay catalog.
-Leave matching, risk checks and funding in Nautilus. A strategy that reads embedded test prices
-needs an adapter to consume generated events before it can participate.
+Run the historical backtest and 100 preassigned seeds through the same execution and reporting
+code. Start each account flat after warm-up, with identical capital, strategy version, options,
+fees, latency, stop rules, funding treatment and final liquidation. Recompute signals, rankings,
+targets, orders and fills from each market. Never feed archived rankings, holdings, returns or
+fills into a simulated strategy. Use the same seeded markets for paired strategy comparisons.
 
-**Check funding first.** The current [catalog writer](native_catalog.py) supplies the rate
-and timestamps. The [simulated exchange](../crates/backtest/src/exchange.rs) also needs
-`next_funding_ns` or a valid interval boundary to [settle a payment](../docs/concepts/backtesting/accounts-and-margin.md#funding).
-Supply that boundary and the corresponding mark. Confirm an actual cash adjustment exactly
-once per eligible position, including at a batch boundary.
+### Volume calculation
 
-- **Research data review** — Produce a coverage table by instrument, field and time. Start
-  with BTC/ETH as a paired execution check and SOL/XRP as basket constituents. Resolve missing
-  history and confirm depth at order arrival before extending to the full dated universe.
-- **Engineering review** — Propose three operations to fit a frozen training model, stream a
-  seeded year and score a completed year. The generator receives no test data. Emit native
-  `OrderBookDepth`, `OrderBookDeltas`, `TradeTick`, `MarkPriceUpdate` and `FundingRateUpdate`
-  events as required. Use fixed-point domain types or `Decimal`. Run each account in a fresh
-  engine with a virtual clock, no credentials, network clients or order routing.
-- **Runtime sizing** — Measure runtime and peak memory on a small development run before
-  scheduling 10,000 years. Stream batches through the engine, keeping all events at a given
-  `ts_init` together. Finalize once at year end. Generate detailed books around required
-  execution windows and throughout any resting order's lifetime. Keep the signal and risk
-  clocks running between orders. Persist summaries and replay seeds for every year.
-- **Verification** — Test deterministic regeneration, synchronized legs, no future reads,
-  exact cutoff and calendar phases, stale or crossed books, volume exhaustion, funding once,
-  state across block boundaries and 999 versus 1,000 joint hits. Replay a known real tape
-  through the same execution path and reconcile orders, positions, costs and equity.
-- **Strategy review** — Run every valid generated year, including years that missed the
-  similarity criteria. Compare paired settings on identical shocks. Report net return and
-  drawdown quantiles, loss and stop frequency, turnover, funding, slippage, partial fills,
-  time unhedged, residual exposure and worst seeds with replayable ledgers. Separate deliberate
-  stresses from validation draws. A failed market model can still expose failure cases, but
-  its strategy loss frequencies remain exploratory.
+For linear Gate perpetuals, sum `abs(filled contracts) * multiplier * fill price` in USDT over
+all fills. Count entries, exits, partial fills and the terminal close once each. Rejected
+orders contribute zero. Market turnover is a separate input to the simulator.
 
-The decision for this review is whether the proposed definitions of a close year and the
-coverage requirements suit each strategy. Rust implementation and dashboard integration
-would follow review.
+Divide the total by the number of UTC days in the common window. Include inactive days and
+days after a stop. Preserve exact quantities and money with domain types or `Decimal`. Reconcile
+the total with the direct trade volumes from [venue.rs](native/src/venue.rs) and the
+[performance report](performance.py). Flag any fee-derived volume estimate and keep it out of
+a comparison that requires measured fills.
+
+Rank `X` against the 100 simulations alone. With exactly 100 runs, each value below `X` adds
+one percentile point and each equal value adds half a point. Compare unrounded totals before
+dividing by the common day count. For quantile `p` between zero and one, linearly interpolate
+at zero-based index `99 * p` in the sorted daily averages. Report the difference from the
+median in USDT per day. Give the percentage difference only for a positive median. If all
+101 accounts have zero volume, label the result **no trading activity**.
+
+### Interpreting the distribution
+
+- Show scheduled decisions, changed targets, accepted rebalances, fills, rejections by reason,
+  active days, exposure and time in cash. Separate absent signals from lot-size failures and
+  liquidity constraints. A flat equity curve can result from an untradeable basket.
+- Repeat the comparison for turnover, net return, maximum drawdown, fees, funding and slippage.
+  Show joint results by seed so a researcher can examine drawdown on low-volume paths. Count
+  losses and stops out of 100. Keep deliberate liquidity, outage and hedge-delay stresses in
+  a separate report.
+- Include every valid path, even with zero trades, capital exhaustion or an early stop. Keep
+  the market running to the common end. Record failures by seed and rerun repaired cases with
+  the same seed. Show the count out of 100 and withhold the final rank until the batch is
+  complete. Never replace a failure with zero or discard outliers.
+- Treat the 100 values as draws conditional on one fitted simulator and starting state.
+  They give limited information about rare losses. Use unusual ranks to guide investigation
+  and forward shadow checks. There is no required percentile or profit threshold for 2026.
+
+## Coverage and implementation
+
+Begin with BTC and ETH for paired execution and BG07380 for a 28-day basket. SOL and XRP can
+exercise individual market feeds. A basket comparison requires its entire eligible ranking
+universe. In the sibling `TestStrategy` checkout, BG07380 uses 103 completed daily rows and
+freezes its targets at midnight for execution at 00:05 UTC. Preserve its original anchor.
+There are 13 scheduled resets in the current 2026 window.
+
+Test whether each proposed basket can trade at the configured capital. At 1,000 USDT, the
+review's isolated opening checks skipped all nine BG07380 resets with complete opening bars.
+Four more dates had missing bars. The [target executor](native/src/targets.rs) can reject
+the whole basket when one leg falls below its minimum or misses its target by more than 10%.
+Record that reason separately from a strategy choosing cash.
+
+A local check of `research/native/gate210.json` and BG07380's trained mappings against the
+Gate catalog found 209 eligible names. Only 152 had a positive-volume five-minute candle
+completed strictly before 2024 in the [local archive](../shared_data/README.md). Audit dated
+eligibility, continuous histories, Binance inputs, funding and book coverage separately.
+For a contract lacking earlier history, identify any proxy trained on similar pre-2024
+contracts. Report the limitation and validate the proxy separately. A restricted universe
+requires its own historical `X` on exactly that universe.
+
+Keep the market policy separate from fitted strategy sizing. Pin the strategy version and
+the data available at the comparison start. Label any use of a later roster or a trading
+policy selected with 2026 information as exploratory. For allocators, regenerate underlying
+sleeves and liquidity flags. For hourly pairs, preserve both legs, signal delays and hedge
+timeouts. Options strategies also require synchronized surfaces, strikes and expiries.
+
+1. **Prepare data and train.** Build a dated coverage manifest. Test the cutoff for both event
+   and receipt time, including lookbacks and forward labels. Save the RL configuration,
+   training hashes, policy weights and random seeds.
+1. **Calibrate and freeze.** Have the proposed Rust `market_scenarios` module under
+   `gate_dashboard/native/` emit market statistics, probe records and checkpoint counts.
+   Score each 2025 iteration and the separate confirmation batch with the
+   [offline benchmark](SIMULATION_BENCHMARK.md). Save the underlying traces and both
+   the numerical result and bias findings.
+1. **Replay.** Stream synchronized events into the [Rust backtest engine](../crates/backtest/src/engine.rs)
+   or a versioned catalog. Use an isolated virtual clock with no credentials or network access.
+   Keep equal timestamps together. Preserve the [catalog's funding boundary](native_catalog.py)
+   and mark, and verify one payment per eligible position. Reconcile a known tape before
+   running the 100 seeds.
+1. **Verify and report.** Check deterministic regeneration, signal timing, order sizing,
+   missing bars, zero activity, ties, stops and terminal liquidation. Verify that changing
+   the historical 2026 tape can change `X` without changing any simulated path. Save the
+   101 run records with a reproducible comparison and all coverage limitations.
+
+The current venue supplies synthetic top-of-book size and the target executor requires
+complete rebalances. Apply the same assumptions to both sides of a candle-based comparison
+and label it accordingly. Claims about depth, partial fills or unhedged exposure require
+an execution model that can carry those states and evidence from books at order arrival.

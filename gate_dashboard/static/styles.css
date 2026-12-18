@@ -684,6 +684,9 @@ select {
 .run-state.failed {
   color: var(--red);
 }
+.run-state.partial {
+  color: #ffd88b;
+}
 .run-state.running {
   color: var(--accent);
 }
@@ -779,6 +782,17 @@ select {
   font: 12px var(--mono);
   margin: 4px 0 0;
   overflow-wrap: anywhere;
+}
+.funding-details {
+  margin-bottom: 16px;
+}
+.funding-details summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.funding-details .table-scroll {
+  max-height: 240px;
+  margin-top: 8px;
 }
 .position-panels {
   display: grid;
@@ -1233,6 +1247,11 @@ dialog select {
 .parameters small {
   color: var(--muted);
   font-size: 10px;
+}
+.parameters .cost-note {
+  flex-basis: 100%;
+  max-width: none;
+  margin: 0;
 }
 .parameters input,
 .parameters select {

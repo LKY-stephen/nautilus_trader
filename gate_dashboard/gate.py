@@ -46,6 +46,10 @@ class GateRateLimit(GateError):
     """Gate refused a request because its request budget was exhausted."""
 
 
+class GateInvalidParameter(GateError):
+    """Gate rejected a request parameter, including unsupported historical ranges."""
+
+
 def number(value: object) -> Decimal | None:
     try:
         result = Decimal(str(value))
@@ -180,6 +184,8 @@ class GateRest:
             ) from exc
         if not response.is_success:
             label = result.get("label") if isinstance(result, dict) else None
+            if response.status_code == 400 and label == "INVALID_PARAM_VALUE":
+                error = GateInvalidParameter
             raise error(
                 f"Gate HTTP {response.status_code}" + (f" ({label})" if label else ""),
                 uncertain=method != "GET"
@@ -371,6 +377,8 @@ class GateRest:
         params = {"contract": symbol, "limit": 12}
         if start is not None and end is not None:
             params.update({"from": start, "to": end - 1, "limit": 100})
+        elif end is not None:
+            params.update({"to": end - 1, "limit": 100})
         settle = settle_for(symbol, public_history=not self.testnet)
         rows = await self._request(
             "GET",

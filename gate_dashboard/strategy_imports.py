@@ -35,7 +35,7 @@ class StrategyParameter:
 
     label: str
     kind: str
-    default: str
+    default: str | None
     choices: tuple[str, ...] = ()
     minimum: str | None = None
     maximum: str | None = None
@@ -97,6 +97,16 @@ class StrategyParameter:
             raise ValueError(f"Expected true or false for {self.label}")
 
 
+TRADING_FEE = StrategyParameter(
+    label="Trading fee per side (bp)",
+    kind="decimal",
+    default=None,
+    minimum="0",
+    maximum="100",
+    step="0.01",
+)
+
+
 @dataclass(frozen=True)
 class BacktestRequest:
     """Replay a variant over [start, end) in UTC seconds using local market data."""
@@ -146,6 +156,7 @@ class StrategyPlugin:
     native_strategy: str | None = None
     source_id: str = field(default="", repr=False, compare=False)
     study: Callable[[BacktestRequest], TargetStudy] | None = None
+    variant_defaults: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def native(
@@ -160,6 +171,7 @@ class StrategyPlugin:
             validate=lambda: None,
             native_strategy=strategy,
             parameters={
+                "trading_fee_bp": TRADING_FEE,
                 "slippage_bp": StrategyParameter(
                     label="Synthetic half-spread (bp)",
                     kind="decimal",
@@ -167,7 +179,7 @@ class StrategyPlugin:
                     minimum="0",
                     maximum="50",
                     step="0.1",
-                )
+                ),
             },
         )
 
@@ -183,8 +195,9 @@ class StrategyPlugin:
     ) -> "StrategyPlugin":
         """Register a Python decision factory with the desk's Rust target strategy."""
         native = cls.native(name, "targets", variants)
-        if "slippage_bp" in (parameters or {}):
-            raise ValueError("The desk supplies slippage_bp")
+        for key in native.parameters:
+            if key in (parameters or {}):
+                raise ValueError(f"The desk supplies {key}")
         return replace(
             native,
             study=study,
@@ -196,12 +209,18 @@ class StrategyPlugin:
     def supports_backtest(self) -> bool:
         return self.native_strategy is not None or self.backtest is not None
 
-    def resolve_options(self, options: dict[str, str]) -> dict[str, str]:
+    def resolve_options(
+        self, options: dict[str, str], *, variant: str | None = None
+    ) -> dict[str, str]:
         """Apply declared defaults and enforce the same constraints in both workers."""
         if not isinstance(options, dict) or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in options.items()
         ):
             raise ValueError("Expected string strategy options")
+        if variant is not None:
+            if variant not in self.variants:
+                raise ValueError("Unknown strategy variant")
+            options = {**self.variant_defaults.get(variant, {}), **options}
         if self.parameters is None:
             # Version 1 custom views validate their own options in the factory
             return options.copy()
@@ -216,6 +235,11 @@ class StrategyPlugin:
             if not isinstance(parameter, StrategyParameter):
                 raise TypeError(f"Invalid parameter definition for {key}")
             value = options.get(key, parameter.default)
+            if value is None:
+                # Only the fee has a per-contract default resolved at execution
+                if key == "trading_fee_bp" and parameter == TRADING_FEE:
+                    continue
+                raise ValueError(f"Missing default for {key}")
             parameter.check(value)
             resolved[key] = value
         return resolved
@@ -316,6 +340,14 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
             or not path.is_file()
         ):
             raise ValueError("Invalid or missing strategy report")
+    if not isinstance(plugin.variant_defaults, dict) or (
+        plugin.variant_defaults.keys() - plugin.variants.keys()
+    ):
+        raise ValueError("Defaults must refer to declared strategy variants")
+    if plugin.variant_defaults and plugin.parameters is None:
+        raise ValueError("Variant defaults require declared parameters")
+    for values in plugin.variant_defaults.values():
+        plugin.resolve_options(values)
     defaults = plugin.resolve_options({})
     if inspect.iscoroutinefunction(plugin.validate) or plugin.validate() is not None:
         raise ValueError("Offline validation must succeed synchronously")
@@ -355,7 +387,9 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
         return
     if plugin.create is None:
         raise ValueError("Version 1 requires a paper session factory")
-    if defaults and plugin.create_configured is None:
+    if (
+        defaults or any(plugin.variant_defaults.values())
+    ) and plugin.create_configured is None:
         raise ValueError("Declared parameters require a configured session factory")
     if inspect.iscoroutinefunction(plugin.create):
         raise ValueError("Expected a synchronous paper session factory")
@@ -377,7 +411,10 @@ def check_plugin(plugin: StrategyPlugin, reserved: set[str]) -> None:
         if inspect.iscoroutinefunction(configured):
             raise ValueError("Expected a synchronous configured session factory")
         _check_sessions(
-            plugin.variants, lambda key, store: configured(key, store, defaults.copy())
+            plugin.variants,
+            lambda key, store: configured(
+                key, store, plugin.resolve_options({}, variant=key)
+            ),
         )
 
 
@@ -657,6 +694,7 @@ class StrategyRegistry:
                     "api_version": plugin.api_version if plugin else None,
                     "error": self.errors.get(k),
                     "variants": plugin.variants if plugin else {},
+                    "variant_defaults": plugin.variant_defaults if plugin else {},
                     "parameters": {
                         key: asdict(value)
                         for key, value in (plugin.parameters or {}).items()

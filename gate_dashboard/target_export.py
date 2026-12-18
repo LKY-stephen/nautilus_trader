@@ -16,7 +16,8 @@ from .strategy_imports import BacktestRequest
 _TRADED_ONLY = "17d1102f21b9797767671a8c1520cbb0cf94e897fcef2f09d67fd8f8cde63e51"
 
 
-def _standard_export(callback: Callable) -> bool:
+def standard_export(callback: Callable) -> bool:
+    """Recognize the original export whose execution the desk controls."""
     scope = getattr(callback, "__globals__", {})
     if (
         scope.get("backtest") is not callback
@@ -36,22 +37,27 @@ def _standard_export(callback: Callable) -> bool:
 
 def replay_export(callback: Callable, request: BacktestRequest) -> dict | None:
     """Keep the approved study, options and independent cost runs of the v1 export."""
-    if not _standard_export(callback):
+    if not standard_export(callback):
         return None
-    from .engine import _run, check_bars
+    from .engine import _run, check_bars, with_trading_fee
 
     export = callback.__globals__
+    # The original study validates its own options and knows nothing about desk fees
+    options = request.options.copy()
+    fee = options.pop("trading_fee_bp", None)
+    original = replace(request, options=options)
     start = max(request.start, export["FIRST"])
     window = request.options["backtest_window"]
     if window != "all":
         start = max(start, request.end - int(window[:-1]) * DAY)
     if start >= request.end:
-        return callback(request)
+        return callback(original)
     if request.end > export["END"] or request.end % export["delay_for"](
         request.variant
     ):
         raise ValueError("Invalid Gate backtest window")
-    study = export["study"](replace(request, start=start))
+    study = export["study"](replace(original, start=start))
+    study = replace(study, data=with_trading_fee(study.data, fee))
     if first_open(start, study.step) >= request.end or request.end % study.step:
         raise ValueError("Expected a complete Gate trading interval")
     check_bars(study.data, start, request.end, study.step, study.warmup)
@@ -71,7 +77,7 @@ def replay_export(callback: Callable, request: BacktestRequest) -> dict | None:
         "taker_rates": {s: str(c.taker) for s, (c, _, _) in study.data.items()},
         "accounting": (
             f"Gate USDT perpetuals with {study.step}-second candles, synthetic bid/ask, "
-            "contract taker fees and settled funding. Trading starts "
+            "taker fees and settled funding. Trading starts "
             f"{datetime.fromtimestamp(start, UTC).isoformat()}. Earlier days stay in cash."
         ),
     }

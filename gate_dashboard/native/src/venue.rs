@@ -131,11 +131,28 @@ pub fn quote(
     slip: Decimal,
     time: u64,
 ) -> Result<QuoteTick> {
+    ensure!(
+        (price.as_decimal() % instrument.price_increment.as_decimal()).is_zero(),
+        "Unrepresentable quote at {time}"
+    );
+    historical_quote(instrument, price, slip, time)
+}
+
+/// Preserves the observed midpoint when an older candle predates a tick change.
+/// Only the synthetic executable prices have to lie on the catalog grid.
+pub fn historical_quote(
+    instrument: &CryptoPerpetual,
+    price: Price,
+    slip: Decimal,
+    time: u64,
+) -> Result<QuoteTick> {
     let tick = instrument.price_increment.as_decimal();
     let mid = price.as_decimal();
-    let offset = (mid * slip / tick).ceil() * tick;
+    let offset = mid * slip;
+    let bid = ((mid - offset) / tick).floor() * tick;
+    let ask = ((mid + offset) / tick).ceil() * tick;
     ensure!(
-        mid > offset && (mid % tick).is_zero(),
+        bid > Decimal::ZERO && bid <= mid && ask >= mid,
         "Unrepresentable quote at {time}"
     );
     // A whole-number limit can have less precision than the contract step.
@@ -148,8 +165,8 @@ pub fn quote(
     ensure!(size.as_decimal() == limit, "Unrepresentable quote size");
     QuoteTick::new_checked(
         instrument.id,
-        Price::from_decimal_dp(mid - offset, instrument.price_precision)?,
-        Price::from_decimal_dp(mid + offset, instrument.price_precision)?,
+        Price::from_decimal_dp(bid, instrument.price_precision)?,
+        Price::from_decimal_dp(ask, instrument.price_precision)?,
         size,
         size,
         time.into(),

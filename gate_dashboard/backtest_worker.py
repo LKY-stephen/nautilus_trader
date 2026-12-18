@@ -35,7 +35,8 @@ def _replay(plugin: StrategyPlugin, request: BacktestRequest, catalogs: Path) ->
     return {**raw, "report_version": 1, "engine": "Version 1 plugin"}
 
 
-def _imported(args: argparse.Namespace) -> dict:
+def _imported(args: argparse.Namespace, *, market: Path | None = None) -> dict:
+    market = MARKET if market is None else market
     registry = StrategyRegistry(args.strategy_root)
     if args.uploaded:
         enabled = registry.attach_uploads(UploadStore(args.history_db.parent))
@@ -51,16 +52,16 @@ def _imported(args: argparse.Namespace) -> dict:
         or args.period not in windows
     ):
         raise ValueError("Strategy does not support this backtest")
-    options = plugin.resolve_options(json.loads(args.options))
+    options = plugin.resolve_options(json.loads(args.options), variant=args.strategy)
     label, start = windows[args.period]
-    with open_history(args.history_db, MARKET, start, END, local_only=True) as history:
+    with open_history(args.history_db, market, start, END, local_only=True) as history:
         request = BacktestRequest(
             variant=args.strategy,
             scenario=args.period,
             start=start,
             end=END,
             options=options.copy(),
-            data_root=MARKET,
+            data_root=market,
             history=history,
         )
         adjustments = []
@@ -76,7 +77,12 @@ def _imported(args: argparse.Namespace) -> dict:
                 )
         result = _report(raw, request, plugin.variants[args.strategy])
         result["history"] = {"requests": history.requests, "inserted": history.inserted}
-        if adjustments or history.flat_bars:
+        if (
+            adjustments
+            or history.flat_bars
+            or result.get("size_skips")
+            or result.get("balance_skips")
+        ):
             result["coverage"] = {
                 "requested_start": start,
                 "requested_end": END,
@@ -88,10 +94,20 @@ def _imported(args: argparse.Namespace) -> dict:
                 notes.append(
                     f"{history.flat_bars:,} quiet five-minute candles carried the prior close with zero volume."
                 )
-            if result.get("quiet_skips"):
-                notes.append(
-                    f"Skipped {result['quiet_skips']:,} rebalances for zero volume in the book."
-                )
+            for key, reason in (
+                ("quiet_skips", "for zero volume in the book"),
+                (
+                    "size_skips",
+                    "because no valid order size was within 10% of a leg's target",
+                ),
+                (
+                    "balance_skips",
+                    "because the free balance could not cover the proposed trades and fees",
+                ),
+            ):
+                if count := result.get(key):
+                    unit = "rebalance" if count == 1 else "rebalances"
+                    notes.append(f"Skipped {count:,} {unit} {reason}.")
             result["accounting"] = " ".join(
                 [result.get("accounting") or "", *notes]
             ).strip()
@@ -109,6 +125,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Replay an imported strategy")
     parser.add_argument("strategy")
     parser.add_argument("period")
+    parser.add_argument("--market", type=Path, default=MARKET)
     parser.add_argument("--history-db", type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--strategy-root", type=Path)
@@ -120,7 +137,7 @@ def main() -> None:
     try:
         # Keep research diagnostics separate from the worker's JSON response
         with redirect_stdout(sys.stderr):
-            result = _imported(args)
+            result = _imported(args, market=args.market)
         print(
             json.dumps(
                 {"result": result}, separators=(",", ":"), default=str, allow_nan=False

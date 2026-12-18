@@ -2,9 +2,10 @@
 
 import gzip
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 
@@ -80,6 +81,7 @@ def archived_funding(
     end: int,
     *,
     previous_boundary: int | None = None,
+    verify_delay: Callable[[int, Decimal], None] | None = None,
 ) -> tuple[dict, dict]:
     """Return all available Gate funding and mark observations, including partial windows."""
     files = _funding_files(root, symbol.replace("_", "") + ".json.gz")
@@ -122,12 +124,6 @@ def archived_funding(
                 )
                 if not previous and not start <= boundary < end:
                     continue
-                if (
-                    not previous
-                    and field == "settlements"
-                    and t % HOUR > FUNDING_CLOCK_SKEW
-                ):
-                    raise SettlementTimeError(symbol, t)
                 if field != "settlements" and t % HOUR:
                     raise GateError(f"Unexpected {field} timestamp for {symbol}")
                 if field == "supplement" and boundary in marks:
@@ -139,6 +135,14 @@ def archived_funding(
                     or values.setdefault(boundary, amount) != amount
                 ):
                     raise GateError(f"Invalid or conflicting {field} for {symbol}")
+                if (
+                    not previous
+                    and field == "settlements"
+                    and t % HOUR > FUNDING_CLOCK_SKEW
+                ):
+                    if verify_delay is None or t % HOUR >= FIVE_MINUTES:
+                        raise SettlementTimeError(symbol, t)
+                    verify_delay(t, amount)
 
     marks.update(supplement)
     return rates, marks
@@ -183,9 +187,15 @@ def archived_candles(
                 yield t, candle(symbol, t, o, h, low, c, v)
 
 
+# Multi-year baskets hold millions of bars. Share immutable Decimals for
+# recurring price strings without changing their scale or rounding them.
+_price = lru_cache(maxsize=65_536)(Decimal)
+
+
 def candle(symbol: str, t: int, o: str, h: str, low: str, c: str, v: str) -> MarketBar:
     """Validate the same price and volume constraints for archive and public data."""
-    opening, high, bottom, close, volume = map(Decimal, (o, h, low, c, v))
+    opening, high, bottom, close = map(_price, (o, h, low, c))
+    volume = Decimal(v)
     if (
         not all(x.is_finite() for x in (opening, high, bottom, close, volume))
         or not 0 < bottom <= min(opening, close) <= max(opening, close) <= high

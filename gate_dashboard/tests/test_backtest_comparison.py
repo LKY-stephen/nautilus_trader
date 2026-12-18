@@ -22,6 +22,7 @@ from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import MARKET
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
+from gate_dashboard.strategies.gate_portfolio import build_strategy
 from gate_dashboard.strategy_imports import BacktestRequest, StrategyParameter
 from gate_dashboard.strategy_uploads import UploadStore
 from gate_dashboard.tests.test_research_worker import ProcessFixture
@@ -191,6 +192,7 @@ class TestAllocationStop(unittest.TestCase):
         self.assertEqual(self.calls, [(3, "8")])
         self.assertEqual(result["curve"][-1]["c"], 130)
         self.assertNotIn("max_drawdown_pct", self.original.parameters)
+        self.assertNotIn("trading_fee_bp", self.adapted.parameters)
         self.assertIs(backtest_plugin(self.adapted), self.adapted)
         other = replace(self.original, variants={"unrelated": "Other"})
         self.assertIs(backtest_plugin(other), other)
@@ -222,6 +224,38 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.addAsyncCleanup(self.worker.stop)
+
+    async def test_trading_fee_inherits_contract_or_shared_rate_and_allows_zero(
+        self,
+    ) -> None:
+        self.registry.loaded["portfolio"] = build_strategy()
+        self.registry.config["portfolio"] = {"upload": "portfolio.py"}
+        url = "/api/backtest/all"
+        with patch.object(self.worker, "start_batch", return_value={}) as start:
+            for value in ("-1", "0.001", "100.01", "NaN", "1e-2"):
+                bad = await self.client.post(
+                    url, json={"pairs": {"trading_fee_bp": value}}
+                )
+                self.assertEqual(bad.status_code, 400, bad.text)
+            start.assert_not_called()
+
+            response = await self.client.post(url)
+            self.assertEqual(response.status_code, 202, response.text)
+            for plan, _ in start.call_args.args[1]:
+                self.assertNotIn("trading_fee_bp", plan.options)
+
+            response = await self.client.post(
+                url + "?option.trading_fee_bp=3.25",
+                json={"momentum": {"trading_fee_bp": "0"}},
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            plans = {plan.strategy: plan.options for plan, _ in start.call_args.args[1]}
+            self.assertEqual(
+                plans["pairs"], {"trading_fee_bp": "3.25", "slippage_bp": "2"}
+            )
+            self.assertEqual(
+                plans["momentum"], {"trading_fee_bp": "0", "slippage_bp": "2"}
+            )
 
     async def test_saved_comparison_recovers_missing_risk_without_rewriting_reports(
         self,
@@ -280,6 +314,51 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
             summary = conn.execute("SELECT summary FROM backtest_batches").fetchone()[0]
         self.assertEqual(json.loads(raw), original)
         self.assertEqual(json.loads(summary), batch)
+
+    async def test_saved_comparison_identifies_a_shortened_zero_trade_window(self):
+        original = self.store.record_backtest(
+            {
+                "start": 0,
+                "end": 1500,
+                "curve": [{"t": 0, "c": "100"}, {"t": 1500, "c": "100"}],
+                "trades": [],
+                "performance": {"return": "0"},
+                "coverage": {
+                    "requested_start": 0,
+                    "requested_end": DAY,
+                    "adjustments": ["Missing stored Gate 5m candle for BAND_USDT"],
+                },
+            }
+        )
+        self.store.record_batch(
+            {
+                "id": "short",
+                "state": "completed",
+                "created": 1,
+                "scenario": "1y",
+                "items": [
+                    {
+                        "id": original["id"],
+                        "state": "completed",
+                        "performance": original["performance"],
+                    }
+                ],
+            }
+        )
+        history = (await self.client.get("/api/backtest/all?scenario=1y")).json()
+        stats = history[0]["items"][0]["performance"]
+        self.assertEqual(stats["return"], "0")
+        self.assertEqual(
+            stats["partial_window"],
+            {
+                "start": 0,
+                "end": 1500,
+                "adjustments": original["coverage"]["adjustments"],
+            },
+        )
+        with closing(self.store.connect()) as conn:
+            saved = conn.execute("SELECT result FROM backtest_results").fetchone()[0]
+        self.assertEqual(json.loads(saved), original)
 
     async def test_comparison_passes_shared_and_individual_settings_to_workers(self):
         self.uploads.save("books", "books.py", SCRIPT, previous_enabled=None)
@@ -341,6 +420,39 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
             basket[0].options, {"max_drawdown_pct": "4.5", "decision_interval": "7d"}
         )
         self.assertEqual(daily[0].options, {"decision_interval": "8h"})
+
+    async def test_strategy_defaults_survive_shared_and_individual_edits(self):
+        fields = {
+            "decision_interval": StrategyParameter(
+                label="Decision interval",
+                kind="choice",
+                choices=("7d", "1d"),
+                default="7d",
+            ),
+            "slippage_bp": StrategyParameter(
+                label="Half-spread", kind="decimal", default="2"
+            ),
+        }
+        defaults = {"demo_two": {"decision_interval": "1d", "slippage_bp": "1"}}
+        self.registry.loaded["books"] = replace(
+            example(), backtest=replay, parameters=fields, variant_defaults=defaults
+        )
+        self.registry.config["books"] = {"upload": "books.py"}
+        catalog = (await self.client.get("/api/strategies")).json()
+        self.assertEqual(catalog[0]["variant_defaults"], defaults)
+        with patch.object(self.worker, "start_batch", return_value={}) as start:
+            response = await self.client.post(
+                "/api/backtest/all?option.slippage_bp=3",
+                json={"demo": {"slippage_bp": "0"}},
+            )
+        self.assertEqual(response.status_code, 202, response.text)
+        first, second = start.call_args.args[1]
+        self.assertEqual(
+            first[0].options, {"decision_interval": "7d", "slippage_bp": "0"}
+        )
+        self.assertEqual(
+            second[0].options, {"decision_interval": "1d", "slippage_bp": "3"}
+        )
 
     async def test_invalid_configuration_rejects_entire_batch_before_any_run(self):
         self.uploads.save("books", "books.py", SCRIPT, previous_enabled=None)

@@ -350,6 +350,11 @@ files or use their own network clients bypass this reader.
 
 ## Backtests and shadow runs
 
+New backtests and Shadow accounts default to **10,000 USDT**. For strategies that
+declare a numeric `capital_usdt` parameter, the dashboard uses this amount when the
+strategy's limits allow it. You can change **Starting equity (USDT)** before starting
+a run. Variant overrides and saved Shadow settings take precedence over the default.
+
 ### Historical scenarios
 
 All windows end at **2026-12-14 00:00 UTC**, exclusive, the cutoff of the archived study.
@@ -407,6 +412,10 @@ shows its Sharpe ratio, annual volatility, drawdown, worst and best day, APY, wi
 profit factor alongside net P&L, trading fees, signed funding and trade count.
 Select a row to review the full report.
 
+- **Parallel strategies** sets how many variants can run at once. The default is two.
+  Choose **All** to start every variant together when the host has enough capacity.
+  Each process needs memory for its strategy and accounts. Use **1 · Sequential**
+  for the original execution mode on smaller machines.
 - **Shared settings** sets the drawdown stop, decision interval, initial equity, fee and spread
   for compatible strategies. Each interval shows how many variants support it. For example,
   selecting `8h` leaves a daily-only strategy on its own schedule.
@@ -433,11 +442,24 @@ For example, `option.trading_fee_bp=3.25` applies 3.25 bp per fill. The body
 `{"pairs":{"trading_fee_bp":"0"}}` overrides that fee for the pairs strategy.
 The server validates all settings before starting the queue.
 
-The worker runs one strategy at a time. Select a completed row or use **Show details for**
-to switch the chart, metrics, configuration, trade history and download. A failed strategy
-shows its error and the next variant runs. **Stop** stops the active replay and skips the
-remaining queue. Completed reports remain available. **Saved comparisons** lists recent
-comparisons for the chosen scenario.
+Use the `workers` query parameter to set the same limit through the API, for example
+`POST /api/backtest/all?scenario=1y&workers=3`. The maximum follows the available CPU
+count, with a minimum of two slots and a maximum of 16. The dashboard starts at most
+one worker per variant and keeps the comparison rows in the original order.
+
+Parallel runs using `market_data` share candles and funding for matching database
+readers, symbols, intervals, warm-up periods and replay windows. The first worker
+loads each series from the local database. Other workers read the same temporary
+files under the dashboard state directory. The desk removes these files after the
+comparison finishes or stops. The report records `history.series_loaded` and
+`history.series_reused`. Custom readers and legacy archives keep their own loading
+rules. Each strategy runs its own signals, orders, costs, risk checks and stress replay.
+
+Select a completed row or use **Show details for** to switch the chart, metrics,
+configuration, trade history and download. A failed strategy shows its error and
+releases its slot. **Stop** ends all active replays and skips the remaining queue.
+Completed reports remain available. **Saved comparisons** lists recent comparisons
+for the chosen scenario.
 
 Expand a **Trade history** row to inspect the positions after entry and after exit or
 rebalance. The dashboard shows reported holdings or timestamped `allocations` weights,

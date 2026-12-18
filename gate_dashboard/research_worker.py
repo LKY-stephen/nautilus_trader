@@ -1,13 +1,15 @@
-"""Supervise one cancellable public-data worker without inheriting venue credentials."""
+"""Supervise one cancellable backtest or comparison without passing venue credentials."""
 
 import asyncio
 import contextlib
 import json
 import logging
+import os
 import sys
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .gate import GateError, current_ms
 from .native import manager, worker_environment
@@ -15,6 +17,7 @@ from .scenarios import MARKET, NATIVE_SCENARIOS
 from .shadow import ShadowStore
 
 LOG = logging.getLogger(__name__)
+MAX_WORKERS = min(16, max(2, os.process_cpu_count() or 2))
 
 
 class BacktestBusy(ValueError):
@@ -53,7 +56,7 @@ class BacktestJob:
     batch: dict | None = None
     queue: object | None = None
     task: asyncio.Task | None = None
-    process: asyncio.subprocess.Process | None = None
+    processes: dict[str, asyncio.subprocess.Process] = field(default_factory=dict)
     canceled: bool = False
 
 
@@ -71,9 +74,17 @@ class ResearchWorker:
             "strategy": self.job.config[0] if active else None,
         }
         if batch:
+            running = [
+                item["strategy"]
+                for item in batch["items"]
+                if item["state"] == "running"
+            ]
             status.update(
                 batch_id=batch["id"],
                 scenario=batch["scenario"],
+                workers=batch["workers"],
+                strategy=running[0] if running else None,
+                running=running,
                 queued=[
                     item["strategy"]
                     for item in batch["items"]
@@ -107,16 +118,22 @@ class ResearchWorker:
             task.add_done_callback(self._observe)
         return await asyncio.shield(self.job.task)
 
-    def start_batch(self, period: str, plans: list[tuple[BacktestSpec, str]]) -> dict:
-        """Reserve the worker for one scenario, including gaps between subprocesses."""
+    def start_batch(
+        self, period: str, plans: list[tuple[BacktestSpec, str]], *, workers: int = 1
+    ) -> dict:
+        """Reserve the desk for one scenario, including gaps between subprocesses."""
         if self.job and not self.job.task.done():
             raise BacktestBusy("A different backtest is running")
         if period not in NATIVE_SCENARIOS or not plans:
             raise ValueError("Choose a scenario with at least one backtest strategy")
+        if not 1 <= workers <= MAX_WORKERS:
+            raise ValueError(f"Choose between 1 and {MAX_WORKERS} parallel strategies")
         configs = [
             (spec.arguments(period), label, spec.options) for spec, label in plans
         ]
-        queue = manager().Comparison(uuid.uuid4().hex, current_ms(), period, configs)
+        queue = manager().Comparison(
+            uuid.uuid4().hex, current_ms(), period, configs, min(workers, len(plans))
+        )
         job = self.job = BacktestJob(configs[0][0], batch=queue.snapshot(), queue=queue)
         self.state = "starting"
         job.task = asyncio.create_task(self._run_batch(job))
@@ -141,46 +158,86 @@ class ResearchWorker:
         return saved
 
     async def _run_batch(self, job: BacktestJob) -> None:
-        queue = job.queue
-        while config := queue.next_run():
-            job.config = tuple(config)
-            self.state = "starting"
-            await self._checkpoint(job)
-            report = None
-            try:
-                if job.canceled:
-                    raise BacktestBusy("Backtest canceled")
-                result = await self._run(job)
-                queue.complete(result)
-                report = result
-            except BacktestBusy:
-                queue.stopped()
-            except (GateError, ValueError, OSError) as exc:
-                queue.fail(str(exc) or type(exc).__name__)
-            except Exception:
-                LOG.exception("Backtest failed for %s", config[0])
-                queue.fail("Unexpected backtest failure")
-            finally:
-                job.process = None
-            self.state = "stopping" if job.canceled else "running"
-            await self._checkpoint(job, report)
-        if job.canceled and job.batch["state"] != "stopped":
-            await self._checkpoint(job)
-        self.state = job.batch["state"]
-
-    async def _checkpoint(self, job: BacktestJob, report: dict | None = None) -> None:
-        snapshot = job.queue.snapshot()
+        workers = job.batch["workers"]
         try:
-            await asyncio.to_thread(self.store.record_batch, snapshot, report)
+            directory = (
+                TemporaryDirectory(prefix="backtest-", dir=self.store.path.parent)
+                if workers > 1
+                else contextlib.nullcontext()
+            )
+            with directory as shared:
+                await self._compare(job, workers, shared)
         except Exception:
-            LOG.exception("Failed to save backtest comparison")
+            LOG.exception("Failed to run backtest comparison")
+            # Only expose results from the last successful checkpoint
             batch = job.batch
-            batch["error"] = "Comparison could not be saved. Check individual runs."
+            batch["error"] = "Comparison failed. Check storage and individual runs."
             batch["state"] = self.state = "failed"
             for item in batch["items"]:
                 if item["state"] in {"running", "queued"}:
                     item["state"] = "stopped"
             raise
+        self.state = job.batch["state"]
+
+    async def _compare(
+        self, job: BacktestJob, workers: int, shared: str | None
+    ) -> None:
+        # Only this task updates the queue and commits reports. A faster strategy
+        # can release its slot without overwriting another strategy's checkpoint.
+        queue = job.queue
+        active = {}
+        try:
+            while True:
+                pending = []
+                while len(active) + len(pending) < workers and (
+                    config := queue.next_run()
+                ):
+                    pending.append(tuple(config))
+                if pending:
+                    await self._checkpoint(job)
+                    for config in pending:
+                        task = asyncio.create_task(self._replay(job, config, shared))
+                        active[task] = config[0]
+                if not active:
+                    break
+                done, _ = await asyncio.wait(
+                    active, return_when=asyncio.FIRST_COMPLETED
+                )
+                while done:
+                    task = done.pop()
+                    strategy = active.pop(task)
+                    await self._checkpoint(job, self._finish(job, strategy, task))
+            if job.canceled and job.batch["state"] != "stopped":
+                await self._checkpoint(job)
+        finally:
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
+
+    @staticmethod
+    def _finish(job: BacktestJob, strategy: str, task: asyncio.Task) -> dict | None:
+        try:
+            report = task.result()
+            if (
+                report.get("strategy") != strategy
+                or report.get("scenario") != job.batch["scenario"]
+            ):
+                raise ValueError("Worker returned a different strategy or scenario")
+            report.update(batch_id=job.batch["id"], id=uuid.uuid4().hex)
+            job.queue.complete(report)
+            return report
+        except BacktestBusy:
+            job.queue.stopped(strategy)
+        except (GateError, ValueError, OSError) as exc:
+            job.queue.fail(strategy, str(exc) or type(exc).__name__)
+        except Exception:
+            LOG.exception("Backtest failed for %s", strategy)
+            job.queue.fail(strategy, "Unexpected backtest failure")
+        return None
+
+    async def _checkpoint(self, job: BacktestJob, report: dict | None = None) -> None:
+        snapshot = job.queue.snapshot()
+        await asyncio.to_thread(self.store.record_batch, snapshot, report)
         job.batch = snapshot
 
     @staticmethod
@@ -195,8 +252,14 @@ class ResearchWorker:
             if job.queue is not None:
                 job.queue.stop()
             self.state = "stopping"
-            if job.process and job.process.returncode is None:
-                self._terminate(job.process)
+            for process in job.processes.values():
+                if process.returncode is None:
+                    self._terminate(process)
+            if job.processes:
+                await asyncio.wait([job.task], timeout=5)
+                for process in job.processes.values():
+                    if process.returncode is None:
+                        self._terminate(process, kill=True)
             await asyncio.gather(asyncio.shield(job.task), return_exceptions=True)
 
     @staticmethod
@@ -208,52 +271,61 @@ class ResearchWorker:
                 process.terminate()
 
     async def _run(self, job: BacktestJob) -> dict:
-        env = worker_environment()
         try:
-            job.process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                "gate_dashboard.backtest_worker",
-                *job.config,
-                "--market",
-                str(MARKET),
-                "--history-db",
-                str(self.store.path.parent / "history.sqlite3"),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=None,
-            )
-            if job.canceled:
-                self._terminate(job.process)
-            else:
-                self.state = "running"
-            output, _ = await asyncio.wait_for(job.process.communicate(), 900)
-            if job.canceled:
-                self.state = "stopped"
-                raise BacktestBusy("Backtest canceled")
-            if job.process.returncode:
-                raise GateError(
-                    f"Backtest worker exited with code {job.process.returncode}"
-                )
-            message = json.loads(output)
-            if "invalid" in message:
-                self.state = "failed"
-                raise ValueError(message["invalid"])
-            if "error" in message:
-                raise GateError(message["error"])
-            report = message["result"]
-            if job.batch:
-                return {**report, "batch_id": job.batch["id"], "id": uuid.uuid4().hex}
+            report = await self._replay(job, job.config, None)
             result = await asyncio.to_thread(self.store.record_backtest, report)
             self.state = "completed"
             return result
-        except TimeoutError as exc:
-            self.state = "failed"
-            raise GateError("Backtest timed out") from exc
-        except (GateError, OSError, json.JSONDecodeError, KeyError):
+        except BacktestBusy:
+            self.state = "stopped"
+            raise
+        except Exception:
             self.state = "failed"
             raise
+
+    async def _replay(
+        self, job: BacktestJob, config: tuple[str, ...], shared: str | None
+    ) -> dict:
+        if job.canceled:
+            raise BacktestBusy("Backtest canceled")
+        env = worker_environment()
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "gate_dashboard.backtest_worker",
+            *config,
+            "--market",
+            str(MARKET),
+            "--history-db",
+            str(self.store.path.parent / "history.sqlite3"),
+            *(("--shared-history", shared) if shared else ()),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=None,
+        )
+        job.processes[config[0]] = process
+        try:
+            if job.canceled:
+                self._terminate(process)
+            else:
+                self.state = "running"
+            output, _ = await asyncio.wait_for(process.communicate(), 900)
+            if job.canceled:
+                raise BacktestBusy("Backtest canceled")
+            if process.returncode:
+                raise GateError(
+                    f"Backtest worker exited with code {process.returncode}"
+                )
+            message = json.loads(output)
+            if "invalid" in message:
+                raise ValueError(message["invalid"])
+            if "error" in message:
+                raise GateError(message["error"])
+            return message["result"]
+        except TimeoutError as exc:
+            raise GateError("Backtest timed out") from exc
         finally:
-            if job.process and job.process.returncode is None:
-                self._terminate(job.process, kill=True)
-                await job.process.wait()
+            if process.returncode is None:
+                self._terminate(process, kill=True)
+                await process.communicate()
+            job.processes.pop(config[0])

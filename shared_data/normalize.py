@@ -76,8 +76,16 @@ def series_csv(path: Path, gate: bool) -> bytes:
     return "".join(",".join(map(str, row)) + "\n" for row in rows).encode()
 
 
-def sql_path(path: Path) -> str:
+def sql_path(path: Path | str) -> str:
     return "'" + str(path).replace("'", "''") + "'"
+
+
+def catalog_path(root: Path, pattern: Path) -> str:
+    """Resolve a published Parquet glob against the checkout at query time."""
+    # DuckDB splits file_search_path on commas for relative paths. Join the single
+    # snapshot root explicitly so a comma in a directory name cannot select another dataset.
+    relative = pattern.relative_to(root).as_posix()
+    return f"path_join(current_setting('file_search_path'), {sql_path(relative)})"
 
 
 def load_csv(db, name: str, columns: str, chunks, root: Path):

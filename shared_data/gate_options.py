@@ -19,7 +19,7 @@ import duckdb
 import httpx
 
 from .archives import ROOT, START, months
-from .normalize import publish, sql_path
+from .normalize import catalog_path, publish, sql_path
 
 API = "https://api.gateio.ws/api/v4/options/"
 BUCKET = "https://gateio-public-data.s3.amazonaws.com/"
@@ -523,25 +523,27 @@ async def history(args):
                 print(period, table, len(rows), flush=True)
 
 
-def register_options(db, root):
+def register_options(db: duckdb.DuckDBPyConnection, root: Path) -> None:
     """Bind options independently of the active perpetual universe and its date filters."""
+    db.execute("SET file_search_path = ?", [str(root.resolve())])
     tables = root / "tables"
     for name, definition in DEFINITIONS.items():
         folder = tables / name
         if any(folder.glob("*.parquet")):
-            db.execute(
-                f"CREATE VIEW {name} AS FROM read_parquet({sql_path(folder / '*.parquet')})"
-            )
+            pattern = catalog_path(root, folder / "*.parquet")
+            db.execute(f"CREATE VIEW {name} AS FROM read_parquet({pattern})")
         else:
             db.execute(f"CREATE TABLE {name}({definition})")
     conflicts = tables / "option_conflicts"
     if any(conflicts.glob("*/*.parquet")):
+        pattern = catalog_path(root, conflicts / "*/*.parquet")
         db.execute(f"""CREATE VIEW option_quote_conflicts AS SELECT *,t*1000000000 AS event_ns
-                  FROM read_parquet({sql_path(conflicts / "*/*.parquet")})""")
+                  FROM read_parquet({pattern})""")
     folder = tables / "option_quotes"
     if any(folder.glob("*/*.parquet")):
+        pattern = catalog_path(root, folder / "*/*.parquet")
         db.execute(f"""CREATE VIEW option_quotes AS SELECT *, t*1000000000 AS event_ns,
-                     'archive_minute' AS clock_source FROM read_parquet({sql_path(folder / "*/*.parquet")})""")
+                     'archive_minute' AS clock_source FROM read_parquet({pattern})""")
     else:
         values = ",".join(f"{name} {VALUE}" for name in COLUMNS.split(","))
         db.execute(f"""CREATE TABLE option_quotes (contract VARCHAR,t BIGINT,receipt_ns BIGINT,

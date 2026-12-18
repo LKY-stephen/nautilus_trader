@@ -1,7 +1,7 @@
 """Public strategy inputs for the desk's Rust Nautilus target executor."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
@@ -139,7 +139,7 @@ class Decisions(Protocol):
 
 
 MarketData = dict[
-    str, tuple[Contract, dict[int, MarketBar], dict[int, tuple[Decimal, Decimal]]]
+    str, tuple[Contract, Mapping[int, MarketBar], dict[int, tuple[Decimal, Decimal]]]
 ]
 
 
@@ -198,6 +198,7 @@ def market_data(
     warmup: int = 3 * DAY,
 ) -> MarketData:
     """Load a common, continuous window of prices and scheduled settlements."""
+    from .comparison_data import series_reader
     from .history import MarketHistory, MissingHistory, WindowChange
     from .scenarios import SettlementTimeError
 
@@ -212,12 +213,13 @@ def market_data(
         history.check_launch(symbols, request.start, step, warmup)
     first = first_open(request.start, step)
     warmup_start = first - warmup
+    read = series_reader(history, interval, step, warmup_start, first)
     data = {}
     try:
         for symbol in symbols:
             contract = Contract.historical(history.contract(symbol))
-            bars = history.bars(symbol, interval, start=warmup_start)
-            data[symbol] = contract, bars, history.settlements(symbol, start=first)
+            bars, funding = read(symbol)
+            data[symbol] = contract, bars, funding
     except (MissingHistory, SettlementTimeError) as exc:
         t = exc.t if isinstance(exc, MissingHistory) else exc.boundary
         if t is None or t // step * step <= first:
@@ -321,15 +323,12 @@ def replay_targets(
         )
         if blocked and len(frame) == len(study.data):
             quiet_frames.append(t)
-        # The first closing quote initializes the venue's cash account, including
-        # studies with no eligible signal at the first open.
-        marked = sorted(exposed) if exposed else list(frame)[:1]
         return (
             frame,
             {} if blocked else {s: format(bar.open, "f") for s, bar in frame.items()},
             # Both the old and the proposed book may need a closing mark, depending
             # on venue acceptance. Other contracts only need the decision frame.
-            {s: format(frame[s].close, "f") for s in marked if s in frame},
+            {s: format(frame[s].close, "f") for s in sorted(exposed) if s in frame},
         )
 
     def decide(t, frame, active, enabled, entered):

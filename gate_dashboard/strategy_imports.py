@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Protocol
 
-from .execution import TargetStudy
+from .execution import CAPITAL, TargetStudy
 from .history import MarketHistory
 from .pair_inputs import bind_pair_reader
 from .shadow import STOPPING, ShadowStore
@@ -486,7 +486,31 @@ def _build_plugin(module: ModuleType) -> StrategyPlugin:
     plugin = factory()
     if isinstance(plugin, StrategyPlugin) and plugin.api_version == API_VERSION:
         bind_pair_reader(module, plugin.variants)
-    return plugin
+
+    # Apply the desk default before validation so both workers and the forms agree
+    if not isinstance(plugin, StrategyPlugin) or not isinstance(
+        plugin.parameters, dict
+    ):
+        return plugin
+
+    capital = plugin.parameters.get("capital_usdt")
+    if (
+        not isinstance(capital, StrategyParameter)
+        or capital.kind not in ("decimal", "integer")
+        or capital.default is None
+    ):
+        return plugin
+
+    capital.check(capital.default)
+    amount = str(CAPITAL)
+    try:
+        capital.check(amount)
+    except ValueError:
+        # Keep the declared default when the strategy restricts the account size
+        return plugin
+
+    fields = {**plugin.parameters, "capital_usdt": replace(capital, default=amount)}
+    return replace(plugin, parameters=fields)
 
 
 def _uploaded_plugin(name: str, source: str) -> StrategyPlugin:

@@ -174,6 +174,97 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(D(result["curve"][-1]["c"]), 998)
         self.assertEqual(result["position_snapshots"][-1]["positions"], [])
 
+    def test_idle_one_tick_contract_does_not_change_weighted_replay(self) -> None:
+        spec = Contract.parse(self.spec)
+        traded = MarketBar(D(100), D(100), D(100), D(100), D(1))
+        tick = D("0.01")
+        quiet = MarketBar(tick, tick, tick, tick, D(0))
+        bars = dict.fromkeys(range(0, 5 * STEP, STEP), traded)
+        actions = {
+            STEP: Weights({}, "Stay in cash"),
+            2 * STEP: Weights({ETH: D("0.5")}, "Entry"),
+            3 * STEP: Weights({}, "Exit"),
+        }
+
+        study = TargetStudy(
+            {ETH: (spec, bars, {})}, lambda: ScheduledDecisions(actions), warmup=STEP
+        )
+
+        # The idle contract comes first even when the account is entirely in cash
+        data = {BTC: (spec, dict.fromkeys(bars, quiet), {}), **study.data}
+
+        for slip in (D("0.0002"), D("0.0015")):
+            with self.subTest(slip=slip):
+                expected = replay_targets(study, STEP, 5 * STEP, slip)
+                result = replay_targets(replace(study, data=data), STEP, 5 * STEP, slip)
+                self.assertEqual(len(result["trades"]), 1)
+                self.assertEqual(result, expected)
+
+    def test_zero_bid_fails_for_an_entry_or_open_position(self) -> None:
+        spec = Contract.parse(self.spec)
+        tick = D("0.01")
+        actions = {STEP: Weights({BTC: D("0.5")}, "Entry")}
+
+        for opening, close in ((tick, D(100)), (D(100), tick)):
+            with self.subTest(opening=opening):
+                bars = {
+                    0: MarketBar(D(100), D(100)),
+                    STEP: MarketBar(opening, close, D(100), tick, D(1)),
+                }
+
+                study = TargetStudy(
+                    {BTC: (spec, bars, {})},
+                    lambda: ScheduledDecisions(actions),
+                    warmup=STEP,
+                )
+
+                with self.assertRaisesRegex(
+                    ValueError, "Unrepresentable quote.*BTC_USDT"
+                ):
+                    replay_targets(study, STEP, 2 * STEP, D("0.0002"))
+
+    def test_one_tick_marks_value_both_sides_without_a_fill(self) -> None:
+        symbol = "COMP_USDT"
+        spec = Contract.parse({**self.spec, "quanto_multiplier": "0.01"})
+        start = 1_759_697_100
+        step = 300
+        tick = D("0.01")
+        traded = MarketBar(D(40), D(40), D(40), D(40), D(100))
+        bars = {
+            start - step: traded,
+            start: traded,
+            start + step: MarketBar(tick, tick, tick, tick, D(1)),
+            start + 2 * step: MarketBar(tick, tick, tick, tick, D(0)),
+            start + 3 * step: traded,
+        }
+
+        for side, mark in ((1, tick), (-1, D("0.02"))):
+            actions = {start: Signal({symbol: D(100 * side)}, "Entry")}
+
+            study = TargetStudy(
+                {symbol: (spec, bars, {})},
+                lambda actions=actions: ScheduledDecisions(actions),
+                step=step,
+                warmup=step,
+            )
+
+            for slip in (D("0.0002"), D("0.0015")):
+                with self.subTest(side=side, slip=slip):
+                    result = replay_targets(study, start, start + 4 * step, slip)
+
+                    (trade,) = result["trades"]
+                    self.assertEqual(trade["closed"], start + 4 * step)
+                    equity = D(10000) + side * D(trade["quantity"]) * (
+                        mark - D(trade["entry"])
+                    )
+                    self.assertEqual(
+                        [D(p["c"]) for p in result["curve"][2:4]], [equity, equity]
+                    )
+                    self.assertEqual(result["valuation_only_marks"], 2)
+                    self.assertEqual(
+                        D(result["curve"][-1]["c"]), 10000 + D(trade["net"])
+                    )
+
     def test_fee_override_is_pinned_for_both_runs_and_preserves_signed_funding(
         self,
     ) -> None:

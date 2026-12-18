@@ -156,6 +156,11 @@ setting is in basis points.
   cannot meet the minimum or is more than 10% from target rejects the rebalance.
   An existing same-direction leg within 10% stays open. Replacements close before
   new entries. This model can produce different turnover from a delta-only book.
+- At a price of one tick, a positive half-spread rounds the bid down to zero.
+  The replay values open longs at one tick and open shorts at two ticks. Both sides
+  have zero size. The report counts these valuations in `valuation_only_marks`.
+  Entries and exits still require a valid executable quote, including stop orders
+  and the final close.
 - The stop observes native equity at each trading candle close. When a stop triggers,
   the venue closes exposure and blocks new entries for the remainder of that run.
   A stop fraction of `None` disables it. Base and stress have independent peaks.

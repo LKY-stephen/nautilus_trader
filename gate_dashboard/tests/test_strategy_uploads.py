@@ -46,6 +46,36 @@ REPLACE = PACKAGE + "replace?filename=Revised.py"
 DELETE = PACKAGE + "delete"
 CODE_HEADER = "X-Strategy-Upload-Code"
 
+CAPITAL_SCRIPT = """from dataclasses import replace
+from gate_dashboard.tests.test_strategy_imports import ExampleSession, example
+from gate_dashboard.strategy_imports import StrategyParameter
+
+class Account(ExampleSession):
+    def __init__(self, key, store, options):
+        self.capital = options["capital_usdt"]
+        super().__init__(key, store)
+
+    def snapshot(self):
+        return {**super().snapshot(), "equity": self.capital}
+
+def replay(request):
+    equity = request.options["capital_usdt"]
+    return {
+        "curve": [{"t": t, "c": equity} for t in (request.start, request.end)],
+        "trades": [],
+    }
+
+def build_strategy():
+    capital = StrategyParameter(
+        label="Starting equity (USDT)", kind="decimal", default="1000",
+        minimum="1", maximum="100000", step="0.01",
+    )
+    return replace(
+        example(), backtest=replay, create_configured=Account,
+        parameters={"capital_usdt": capital},
+    )
+"""
+
 
 def revision(entry: dict) -> dict:
     return {"If-Match": f'"{entry["revision"]}"'}
@@ -174,6 +204,51 @@ class TestStrategyUploads(unittest.IsolatedAsyncioTestCase):
                 (await client.post(PACKAGE + "validate")).json()[0]["validated"]
             )
             self.assertTrue((await client.post(PACKAGE + "import")).json()[0]["loaded"])
+
+    async def test_backtest_and_shadow_default_to_desk_capital(self) -> None:
+        async with self.dashboard() as client:
+            response = await client.post(UPLOAD, content=CAPITAL_SCRIPT)
+            self.assertEqual(response.status_code, 201, response.text)
+            (entry,) = response.json()
+            self.assertEqual(entry["parameters"]["capital_usdt"]["default"], "10000")
+
+            worker = self.app.state.dashboard.research
+            with patch.object(worker, "start_batch", return_value={}) as start:
+                response = await client.post("/api/backtest/all")
+                self.assertEqual(response.status_code, 202, response.text)
+                _, plans = start.call_args.args
+                self.assertEqual(
+                    [spec.options["capital_usdt"] for spec, _ in plans],
+                    ["10000", "10000"],
+                )
+
+            for variant, query, amount in (
+                ("demo", "", "10000"),
+                ("demo_two", "&option.capital_usdt=1250.75", "1250.75"),
+            ):
+                params = f"?strategy={variant}{query}"
+                replay = await client.post("/api/backtest" + params)
+                self.assertEqual(replay.status_code, 200, replay.text)
+                self.assertEqual(replay.json()["performance"]["starting_usdt"], amount)
+                shadow = await client.post("/api/shadow/control/start" + params)
+                self.assertEqual(shadow.status_code, 200, shadow.text)
+                self.assertEqual(shadow.json()["equity"], amount)
+                self.assertEqual(shadow.json()["options"]["capital_usdt"], amount)
+                await self.app.state.dashboard.shadow_tasks[variant]
+                await client.post(f"/api/shadow/control/stop?strategy={variant}")
+
+    async def test_starting_equity_respects_the_strategy_limit(self) -> None:
+        script = CAPITAL_SCRIPT.replace('maximum="100000"', 'maximum="5000"')
+        async with self.dashboard() as client:
+            response = await client.post(UPLOAD, content=script)
+            self.assertEqual(response.status_code, 201, response.text)
+            (entry,) = response.json()
+            self.assertEqual(entry["parameters"]["capital_usdt"]["default"], "1000")
+            for path in ("/api/backtest", "/api/shadow/control/start"):
+                response = await client.post(
+                    f"{path}?strategy=demo&option.capital_usdt=10000"
+                )
+                self.assertEqual(response.status_code, 400, response.text)
 
     async def test_batch_keeps_valid_scripts_on_both_sides_of_a_conflict(self) -> None:
         second = SCRIPT.replace(

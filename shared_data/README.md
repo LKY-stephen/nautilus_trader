@@ -2,14 +2,33 @@
 
 The research database is `market/normalized/market.duckdb`. Keep its sibling `tables/`
 directory with it. The catalogue reads those compressed Parquet partitions directly.
-Use this database for training, testing and replay. The files under `sources/` are
-download staging, metadata, verification evidence and unfinished months. The database
-and all public data are local and excluded from Git.
+Use this database for training, testing and replay. Git LFS stores the catalogue and
+Parquet files. Git tracks the small candle metadata files alongside the partitions.
+Downloads, import receipts, audit reports and backups stay local.
 
 Install [the dashboard dependencies](../gate_dashboard/dependencies.txt) into the managed
 Python environment. Run the module commands below from the repository root with
 `python/.venv/bin/python` on Unix or `python/.venv/Scripts/python.exe` on Windows.
 Only public exchange data is used. The commands require no trading credentials.
+
+## Restoring a snapshot
+
+Install Git LFS. If the checkout contains pointer files, run these commands from the
+repository root to download the snapshot. Allow space for both the LFS cache and the
+working copy. The December 2026 snapshot takes about 56 GiB in each.
+
+```sh
+git lfs install --local
+git lfs pull --include="shared_data/market/normalized/**"
+```
+
+The dashboard and `connect()` resolve the tables relative to the catalogue. For a
+DuckDB shell, start in `shared_data/market/normalized/` and open `market.duckdb`.
+Reading the snapshot requires no import. Rebuilding it also requires the original
+`sources/` and `inventory/` directories, including the backfill evidence.
+
+After a refresh, stage `market.duckdb` and `tables/` together with Git LFS enabled.
+Check the remote's LFS storage and bandwidth allowances before pushing.
 
 ## Reading a snapshot
 
@@ -162,7 +181,7 @@ For unpublished months, `shared_data.recent_trades --start ... --end ...` takes
 one month or a smaller window within a calendar month. It removes individual trades
 after aggregation. Rerun candle normalization after a recovery. Check missing funding
 with `shared_data.archives gate funding --verify-gaps` or the Binance equivalent.
-Publish the catalogue again after any change of tables, metadata, gaps or location.
+Publish the catalogue again after any change of tables, metadata or gaps.
 
 ```sh
 python/.venv/bin/python -m shared_data.gate_options history

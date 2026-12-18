@@ -31,8 +31,9 @@ from shared_data.archives import (
 )
 from shared_data.compact import compact
 from shared_data.gate_bars import trade_closes
+from shared_data.gate_options import save_rows
 from shared_data.gate_trades import destinations, summarize
-from shared_data.market_db import connect, publish_catalog
+from shared_data.market_db import DATABASE, connect, publish_catalog
 from shared_data.normalize import build_candles, build_financing, partition
 from shared_data.recent_trades import _trade_slice, publish_trades, trade_page
 from shared_data.short_bars import build_short
@@ -155,6 +156,37 @@ class TestMarketDatabase(unittest.TestCase):
                 with duckdb.connect() as db:
                     operation(db, self.root, item, START, END)
         publish_catalog(self.root, START, END)
+
+    def test_snapshot_reads_only_the_checked_out_catalogue_and_tables(self) -> None:
+        save_rows(
+            self.root / "tables" / "option_windows" / "2023-01.parquet",
+            "option_windows",
+            [("BTC_USDT", START, END)],
+        )
+        self.build()
+
+        # DuckDB treats commas as separators between search directories
+        checkout = self.root.parent / "another checkout, with comma"
+        checkout.mkdir()
+
+        for name in (DATABASE, "tables"):
+            (self.root / name).rename(checkout / name)
+
+        with connect(checkout) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT close FROM candles WHERE venue='gate' AND t=?", [START]
+                ).fetchone(),
+                (Decimal(PRICE),),
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM marks").fetchone(), (3,))
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM funding").fetchone(), (6,)
+            )
+            self.assertEqual(
+                db.execute("SELECT * FROM option_windows").fetchall(),
+                [("BTC_USDT", START, END)],
+            )
 
     def test_archive_compaction_refresh_preserves_prices_payments_and_options(self):
         until = START + 31 * 86400

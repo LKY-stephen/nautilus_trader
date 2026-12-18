@@ -138,6 +138,33 @@ pub fn quote(
     historical_quote(instrument, price, slip, time)
 }
 
+/// Values existing positions without offering liquidity at the minimum price.
+pub(crate) fn valuation_quote(
+    instrument: &CryptoPerpetual,
+    mid: Decimal,
+    slip: Decimal,
+    time: u64,
+) -> Result<QuoteTick> {
+    let tick = instrument.price_increment.as_decimal();
+
+    if mid == tick && slip > Decimal::ZERO && slip < Decimal::ONE {
+        // At one tick any positive half-spread rounds the bid to zero and the ask
+        // to two ticks. Keep the observed price for long valuation only.
+        let empty = Quantity::zero(instrument.size_precision);
+        return QuoteTick::new_checked(
+            instrument.id,
+            instrument.price_increment,
+            Price::from_decimal_dp(tick * Decimal::TWO, instrument.price_precision)?,
+            empty,
+            empty,
+            time.into(),
+            time.into(),
+        );
+    }
+
+    historical_quote(instrument, Price::from_decimal(mid)?, slip, time)
+}
+
 /// Preserves the observed midpoint when an older candle predates a tick change.
 /// Only the synthetic executable prices have to lie on the catalog grid.
 pub fn historical_quote(
@@ -153,7 +180,8 @@ pub fn historical_quote(
     let ask = ((mid + offset) / tick).ceil() * tick;
     ensure!(
         bid > Decimal::ZERO && bid <= mid && ask >= mid,
-        "Unrepresentable quote at {time}"
+        "Unrepresentable quote at {time} for {} (mid {mid}, tick {tick}, bid {bid}, ask {ask})",
+        instrument.raw_symbol
     );
     // A whole-number limit can have less precision than the contract step.
     // The matching engine requires both quote sizes at instrument precision.

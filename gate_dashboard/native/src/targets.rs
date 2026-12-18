@@ -130,6 +130,7 @@ pub(crate) struct TargetAccount {
     reasons: BTreeMap<(InstrumentId, u64), String>,
     group: u64,
     last: Option<u64>,
+    valuation_only_marks: u64,
 }
 
 fn invalid(err: anyhow::Error) -> PyErr {
@@ -187,6 +188,7 @@ impl TargetAccount {
             reasons: BTreeMap::new(),
             group: 0,
             last: None,
+            valuation_only_marks: 0,
         })
     }
 
@@ -413,13 +415,36 @@ impl TargetAccount {
     }
 
     fn mark(&mut self, time: u64, prices: &Prices) -> Result<Decimal> {
-        if !prices.is_empty() {
-            let data = prices
-                .iter()
-                .map(|(symbol, price)| self.tick(symbol, price, time).map(Data::Quote))
-                .collect::<Result<Vec<_>>>()?;
+        // A decision frame can contain idle contracts with no executable bid.
+        // Value only actual positions, including the old book after a rejected order.
+        let cache = self.engine.kernel().cache();
+        let mut data = Vec::new();
+
+        for position in cache
+            .borrow()
+            .positions_open_refs(None, None, None, None, None)
+        {
+            let symbol = self.name(position.instrument_id);
+            let price = prices
+                .get(&symbol)
+                .with_context(|| format!("missing price for open {symbol} at {time}"))?;
+            let quote = venue::valuation_quote(
+                &self.instruments[&symbol],
+                Decimal::from_str_exact(price)?,
+                self.slip,
+                time,
+            )?;
+
+            if quote.bid_size.is_zero() {
+                self.valuation_only_marks += 1;
+            }
+            data.push(Data::Quote(quote));
+        }
+
+        if !data.is_empty() {
             self.observe(time, data)?;
         }
+
         let i = self
             .instruments
             .values()
@@ -537,6 +562,12 @@ impl TargetAccount {
         if limit.is_some_and(|v| v <= Decimal::ZERO || v > Decimal::ONE) {
             return Err(PyValueError::new_err("Invalid drawdown stop"));
         }
+
+        // Initialize the cash account without manufacturing a quote for an idle contract
+        self.engine
+            .run(Some((start * NS).into()), None, None, true)
+            .map_err(invalid)?;
+
         let mut peak = self.capital;
         let mut curve = vec![json!({"t":start,"c":peak.to_string()})];
         let mut snapshots = Vec::new();
@@ -676,6 +707,9 @@ impl TargetAccount {
         }
         if balance_skips > 0 {
             result["balance_skips"] = json!(balance_skips);
+        }
+        if self.valuation_only_marks > 0 {
+            result["valuation_only_marks"] = json!(self.valuation_only_marks);
         }
         if let Some(time) = depleted {
             result["depleted_at"] = json!(time);

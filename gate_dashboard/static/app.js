@@ -781,12 +781,13 @@ function comparisonSummary(batch) {
     (row) => row.performance?.partial_window,
   ).length;
   const failed = batch.items.filter((row) => row.state === "failed").length;
-  const running = batch.items.find((row) => row.state === "running");
+  const running = batch.items.filter((row) => row.state === "running");
   return [
     done + " of " + batch.items.length + " completed",
     partial ? partial + " with partial history" : "",
     failed ? failed + " failed" : "",
-    running ? "Running " + running.symbol : "",
+    running.length === 1 ? "Running " + running[0].symbol : "",
+    running.length > 1 ? running.length + " running" : "",
     batch.state === "stopped" ? "Stopped" : "",
     batch.error,
   ]
@@ -964,6 +965,7 @@ async function runBacktest(event) {
   });
   const requestOptions = { method: "POST" };
   if (all) {
+    params.set("workers", element("research-workers").value);
     requestOptions.headers = { "Content-Type": "application/json" };
     requestOptions.body = JSON.stringify(comparisonParameters.values());
   } else {
@@ -1429,9 +1431,9 @@ function renderShadow() {
   if (active && live.options) {
     for (const input of fields.elements) {
       const key = input.name.slice("option.".length);
-      // Recorded settings are shown separately. Keep edits for the next run.
-      if (!sharedRunKeys.has(key) && Object.hasOwn(live.options, key))
-        input.value = live.options[key];
+      // Keep the next run's starting equity independent of the active account
+      if (key === "capital_usdt" || sharedRunKeys.has(key)) continue;
+      if (Object.hasOwn(live.options, key)) input.value = live.options[key];
     }
   }
   const run =
@@ -1654,6 +1656,10 @@ function updateBacktestControls() {
     ["starting", "running", "stopping"].includes(worker?.state) || runningBatch;
   const locked = backtestBusy || runningBatch || Boolean(worker?.batch_id);
   strategy.disabled = locked || !backtestCount;
+  const workers = element("research-workers");
+  workers.closest("label").hidden = !comparing() || backtestCount < 2;
+  workers.disabled = locked;
+  if (worker?.workers) workers.value = String(worker.workers);
   element("research-scenario").disabled = locked;
   element("research-parameters").disabled = locked;
   const run = element("run-backtest");
@@ -2086,6 +2092,7 @@ function updateUploadActions() {
           key &&
           (shadowActive(state.snapshot?.shadows?.[key]) ||
             state.snapshot?.backtest_worker?.strategy === key ||
+            state.snapshot?.backtest_worker?.running?.includes(key) ||
             state.snapshot?.backtest_worker?.queued?.includes(key)),
       );
     entry.querySelector(".upload-busy").hidden = !busy;

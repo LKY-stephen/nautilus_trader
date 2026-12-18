@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -18,7 +19,7 @@ from gate_dashboard.allocation_replay import backtest_plugin
 from gate_dashboard.backtest_worker import _report
 from gate_dashboard.basket_replay import replay_with_positions
 from gate_dashboard.execution import DAY
-from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
+from gate_dashboard.research_worker import MAX_WORKERS, BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import MARKET
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
@@ -552,6 +553,81 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
         self.assertIsNone(self.worker.job)
 
+    async def test_worker_limit_is_validated_before_scheduling(self):
+        self.registry.loaded["books"] = replace(example(), backtest=replay)
+        self.registry.config["books"] = {"upload": "books.py"}
+        url = "/api/backtest/all"
+        html = (await self.client.get("/")).text
+        self.assertIn('id="research-workers"', html)
+        self.assertIn('<option value="2" selected>All 2</option>', html)
+        with patch.object(self.worker, "start_batch", return_value={}) as start:
+            for query in ("0", str(MAX_WORKERS + 1), "-1", "2.5", "2&workers=1", ""):
+                response = await self.client.post(url + "?workers=" + query)
+                self.assertEqual(response.status_code, 400, response.text)
+            start.assert_not_called()
+            for query, count in (
+                ("", 2),
+                ("?workers=1", 1),
+                (f"?workers={MAX_WORKERS}", MAX_WORKERS),
+            ):
+                response = await self.client.post(url + query)
+                self.assertEqual(response.status_code, 202, response.text)
+                self.assertEqual(start.call_args.kwargs["workers"], count)
+
+    async def test_parallel_completion_releases_one_slot_and_stop_drains_the_rest(self):
+        plans = [
+            (BacktestSpec(key, key, None, {}), key)
+            for key in ("one", "two", "three", "four")
+        ]
+        self.registry.loaded["two"] = replace(example(), variants={"two": "Second"})
+        self.registry.config["two"] = {"enabled": True}
+        second = ProcessFixture(
+            {
+                "result": {
+                    "strategy": "two",
+                    "scenario": "1y",
+                    "net": "12",
+                    "drawdown": "0.1",
+                    "trade_count": 4,
+                    "performance": {"return": "0.12"},
+                }
+            }
+        )
+        first, third = ProcessFixture({}), ProcessFixture({})
+        launch = AsyncMock(side_effect=[first, second, third])
+        self.enterContext(patch("asyncio.create_subprocess_exec", launch))
+        async with asyncio.timeout(5):
+            self.worker.start_batch("1y", plans, workers=2)
+            while launch.await_count < 2:
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.worker.status()["running"], ["one", "two"])
+            response = await self.client.post("/api/strategies/two/unload")
+            self.assertEqual(response.status_code, 409)
+            second.written.set()
+            while launch.await_count < 3:
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.worker.status()["running"], ["one", "three"])
+            self.assertEqual(self.worker.status()["queued"], ["four"])
+            calls = [call.args for call in launch.await_args_list]
+            folders = {args[args.index("--shared-history") + 1] for args in calls}
+            (folder,) = folders
+            self.assertTrue(Path(folder).is_dir())
+            saved = self.store.batches("1y")[0]
+            self.assertEqual(saved["items"][1]["state"], "completed")
+            report = self.store.backtest(saved["items"][1]["id"])
+            self.assertEqual(report["strategy"], "two")
+            self.assertEqual(report["batch_id"], saved["id"])
+            await self.worker.stop()
+        self.assertFalse(Path(folder).exists())
+        self.assertEqual(launch.await_count, 3)
+        self.assertEqual((first.returncode, third.returncode), (-15, -15))
+        batch = self.store.batches("1y")[0]
+        self.assertEqual(batch["state"], "stopped")
+        self.assertEqual(
+            [item["state"] for item in batch["items"]],
+            ["stopped", "completed", "stopped", "stopped"],
+        )
+
     async def test_stop_keeps_completed_and_prevents_later_starts(self):
         plans = [
             (BacktestSpec(key, key, None, {}), key) for key in ("one", "two", "three")
@@ -598,3 +674,31 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
             ["completed", "stopped", "stopped"],
         )
         self.assertEqual(self.store.backtest(batch["items"][0]["id"])["net"], "5")
+
+    async def test_failed_parallel_checkpoint_reaps_other_workers(self):
+        plans = [
+            (BacktestSpec(key, key, None, {}), key) for key in ("one", "two", "three")
+        ]
+        first, second = ProcessFixture({"invalid": "missing input"}), ProcessFixture({})
+        launch = AsyncMock(side_effect=[first, second])
+        first.written.set()
+        with (
+            patch("asyncio.create_subprocess_exec", launch),
+            patch.object(
+                self.store,
+                "record_batch",
+                side_effect=[None, sqlite3.OperationalError("full")],
+            ),
+            self.assertLogs("gate_dashboard.research_worker", "ERROR"),
+        ):
+            self.worker.start_batch("1y", plans, workers=2)
+            with self.assertRaises(sqlite3.OperationalError):
+                await self.worker.job.task
+        self.assertEqual(launch.await_count, 2)
+        self.assertEqual(second.returncode, -15)
+        self.assertEqual(self.worker.status()["state"], "failed")
+        self.assertFalse(self.worker.job.processes)
+        self.assertFalse(list(self.store.path.parent.glob("backtest-*")))
+        self.assertEqual(
+            {item["state"] for item in self.worker.job.batch["items"]}, {"stopped"}
+        )

@@ -53,14 +53,24 @@ struct Comparison {
     created: u64,
     scenario: String,
     items: Vec<Item>,
-    cursor: usize,
+    workers: usize,
     stopping: bool,
 }
 
 #[pymethods]
 impl Comparison {
     #[new]
-    fn new(id: String, created: u64, scenario: String, plans: Vec<Plan>) -> PyResult<Self> {
+    #[pyo3(signature = (id, created, scenario, plans, workers=1))]
+    fn new(
+        id: String,
+        created: u64,
+        scenario: String,
+        plans: Vec<Plan>,
+        workers: usize,
+    ) -> PyResult<Self> {
+        if workers == 0 {
+            return Err(PyValueError::new_err("Expected at least one worker"));
+        }
         let mut seen = HashSet::new();
         let mut items = Vec::with_capacity(plans.len());
         for (args, label, options) in plans {
@@ -85,19 +95,30 @@ impl Comparison {
             created,
             scenario,
             items,
-            cursor: 0,
+            workers,
             stopping: false,
         })
     }
 
     fn next_run(&mut self) -> PyResult<Option<Vec<String>>> {
-        if self.stopping || self.cursor == self.items.len() {
+        if self.stopping {
             return Ok(None);
         }
-        let item = &mut self.items[self.cursor];
-        if !matches!(item.status, Status::Queued) {
+        let running = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.status, Status::Running))
+            .count();
+        if running >= self.workers {
             return Err(PyValueError::new_err("Worker already assigned"));
         }
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| matches!(item.status, Status::Queued))
+        else {
+            return Ok(None);
+        };
         item.status = Status::Running;
         Ok(Some(item.args.clone()))
     }
@@ -116,25 +137,26 @@ impl Comparison {
         {
             row.set_item("drawdown_stop_at", value)?;
         }
-        self.finish(Status::Completed(row.unbind()))
+        let strategy = report.as_any().get_item("strategy")?.extract::<String>()?;
+        self.finish(&strategy, Status::Completed(row.unbind()))
     }
 
-    fn fail(&mut self, reason: String) -> PyResult<()> {
-        self.finish(Status::Failed(reason))
+    fn fail(&mut self, strategy: &str, reason: String) -> PyResult<()> {
+        self.finish(strategy, Status::Failed(reason))
     }
 
     fn stop(&mut self) {
         self.stopping = true;
-        for item in &mut self.items[self.cursor..] {
+        for item in &mut self.items {
             if matches!(item.status, Status::Queued) {
                 item.status = Status::Stopped;
             }
         }
     }
 
-    fn stopped(&mut self) -> PyResult<()> {
+    fn stopped(&mut self, strategy: &str) -> PyResult<()> {
         self.stop();
-        self.finish(Status::Stopped)
+        self.finish(strategy, Status::Stopped)
     }
 
     fn snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -142,6 +164,7 @@ impl Comparison {
         batch.set_item("id", &self.id)?;
         batch.set_item("created", self.created)?;
         batch.set_item("scenario", &self.scenario)?;
+        batch.set_item("workers", self.workers)?;
         let items = PyList::empty(py);
         for item in &self.items {
             let row = PyDict::new(py);
@@ -165,10 +188,14 @@ impl Comparison {
             items.append(row)?;
         }
         batch.set_item("items", items)?;
-        let state = if self.stopping {
-            "stopped"
-        } else if self.cursor < self.items.len() {
+        let state = if self
+            .items
+            .iter()
+            .any(|item| matches!(item.status, Status::Running | Status::Queued))
+        {
             "running"
+        } else if self.stopping {
+            "stopped"
         } else if self
             .items
             .iter()
@@ -184,14 +211,13 @@ impl Comparison {
 }
 
 impl Comparison {
-    fn finish(&mut self, status: Status) -> PyResult<()> {
+    fn finish(&mut self, strategy: &str, status: Status) -> PyResult<()> {
         let item = self
             .items
-            .get_mut(self.cursor)
-            .filter(|item| matches!(item.status, Status::Running))
+            .iter_mut()
+            .find(|item| item.args[0] == strategy && matches!(item.status, Status::Running))
             .ok_or_else(|| PyValueError::new_err("No run in progress"))?;
         item.status = status;
-        self.cursor += 1;
         Ok(())
     }
 }
@@ -263,6 +289,47 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn test_comparison_matches_out_of_order_results_to_running_variants() {
+        Python::initialize();
+        Python::attach(|py| {
+            let plans = ["a", "b", "c"]
+                .into_iter()
+                .map(|name| {
+                    (
+                        vec![name.to_owned(), "1y".to_owned()],
+                        name.to_owned(),
+                        HashMap::new(),
+                    )
+                })
+                .collect();
+            let mut queue = Comparison::new("id".into(), 1, "1y".into(), plans, 2).unwrap();
+            assert_eq!(queue.next_run().unwrap().unwrap()[0], "a");
+            assert_eq!(queue.next_run().unwrap().unwrap()[0], "b");
+            assert!(queue.next_run().is_err());
+            assert!(queue.fail("c", "unassigned".into()).is_err());
+            queue.fail("b", "bad input".into()).unwrap();
+            assert!(queue.fail("b", "duplicate".into()).is_err());
+            assert_eq!(queue.next_run().unwrap().unwrap()[0], "c");
+            queue.stopped("c").unwrap();
+            assert!(queue.next_run().unwrap().is_none());
+            let snapshot = queue.snapshot(py).unwrap();
+            assert_eq!(
+                snapshot
+                    .as_any()
+                    .get_item("state")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "running"
+            );
+            queue.stopped("a").unwrap();
+            assert!(matches!(queue.items[0].status, Status::Stopped));
+            assert!(matches!(queue.items[1].status, Status::Failed(_)));
+            assert!(matches!(queue.items[2].status, Status::Stopped));
+        });
+    }
+
+    #[rstest]
     fn test_cancel_does_not_restart_or_skip_active_run() {
         Python::initialize();
         Python::attach(|py| {
@@ -276,12 +343,12 @@ mod tests {
                     )
                 })
                 .collect();
-            let mut queue = Comparison::new("id".into(), 1, "14d".into(), plans).unwrap();
+            let mut queue = Comparison::new("id".into(), 1, "14d".into(), plans, 1).unwrap();
             assert_eq!(queue.next_run().unwrap().unwrap()[0], "a");
             assert!(queue.next_run().is_err());
-            queue.fail("lost worker".to_owned()).unwrap();
+            queue.fail("a", "lost worker".to_owned()).unwrap();
             assert_eq!(queue.next_run().unwrap().unwrap()[0], "b");
-            queue.stopped().unwrap();
+            queue.stopped("b").unwrap();
             assert!(queue.next_run().unwrap().is_none());
             let snapshot = queue.snapshot(py).unwrap();
             assert_eq!(
@@ -353,6 +420,19 @@ mod tests {
         assert_eq!(quote.bid_price, Price::from(bid));
         assert_eq!(quote.ask_price, Price::from(ask));
         assert!(venue::historical_quote(&contract, Price::from("0.01"), Decimal::ZERO, 1).is_err());
+    }
+
+    #[rstest]
+    fn test_one_tick_valuation_has_no_executable_depth(contract: CryptoPerpetual) {
+        let tick = contract.price_increment;
+        let slip = Decimal::new(2, 4);
+        let mark = venue::valuation_quote(&contract, tick.as_decimal(), slip, 1).unwrap();
+
+        assert_eq!(mark.bid_price, tick);
+        assert_eq!(mark.ask_price, Price::from("0.2"));
+        assert!(mark.bid_size.is_zero() && mark.ask_size.is_zero());
+        assert!(venue::historical_quote(&contract, tick, slip, 1).is_err());
+        assert!(venue::valuation_quote(&contract, Decimal::new(9, 2), slip, 1).is_err());
     }
 
     #[rstest]

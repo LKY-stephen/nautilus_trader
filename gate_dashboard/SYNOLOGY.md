@@ -263,15 +263,16 @@ when you no longer need it.
    and save its run ID. Keep the old journal separately. Do not copy an active SQLite file or
    point both machines at the same journal.
 1. In the NAS dashboard, select **Shadow → Altcoin pairs · 5 min guarded → Focused → Start shadow**
-   at least five minutes before the next UTC hour. The new paper book starts flat with 1,000
-   simulated USDT. The strategy warms up three minutes before each hour, scans around ten seconds
-   after it, and waits five minutes from the boundary for simulated fills.
+   at least five minutes before the next UTC hour. The new paper book starts flat with 10,000
+   simulated USDT by default. The strategy warms up three minutes before each hour, scans
+   around ten seconds after it, and waits five minutes from the boundary for simulated fills.
 1. Close the browser. Reopen it later on a connected device and select the same strategy. Verify that the
    run ID persists, the journal contains minute equity samples, and a `signal` event appears
    each hour. A scan can succeed with zero trades. A timeout shows `degraded` until a successful
    later scan. Check the public Gate and Binance feeds and DSM clock if it persists.
 1. Monitor CPU, RAM and swap for 24 hours, including an hourly scan during a backtest. The app
-   and its worker have a 3 GiB limit and one backtest slot. The longest guarded backtest used
+   and all its workers share the 3 GiB limit. For **Run all**, set **Parallel strategies**
+   to **1 · Sequential** on this deployment. The longest guarded backtest used
    approximately 1.33 GiB of worker memory on the development machine. If scans slip, keep
    heavy replays on the workstation. Check that the NAS can reach the public feeds on
    `api.gateio.ws`, `fx-ws.gateio.ws`, `fapi.binance.com` and `fstream.binance.com`.

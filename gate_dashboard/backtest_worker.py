@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .allocation_replay import backtest_plugin
 from .basket_replay import replay_with_positions
+from .comparison_data import share_history
 from .gate import GateError
 from .history import WindowChange, open_history
 from .performance import performance
@@ -54,7 +55,10 @@ def _imported(args: argparse.Namespace, *, market: Path | None = None) -> dict:
         raise ValueError("Strategy does not support this backtest")
     options = plugin.resolve_options(json.loads(args.options), variant=args.strategy)
     label, start = windows[args.period]
-    with open_history(args.history_db, market, start, END, local_only=True) as history:
+    with (
+        open_history(args.history_db, market, start, END, local_only=True) as history,
+        share_history(getattr(args, "shared_history", None)) as shared,
+    ):
         request = BacktestRequest(
             variant=args.strategy,
             scenario=args.period,
@@ -77,11 +81,16 @@ def _imported(args: argparse.Namespace, *, market: Path | None = None) -> dict:
                 )
         result = _report(raw, request, plugin.variants[args.strategy])
         result["history"] = {"requests": history.requests, "inserted": history.inserted}
+        if shared and (shared.loaded or shared.reused):
+            result["history"].update(
+                series_loaded=shared.loaded, series_reused=shared.reused
+            )
         if (
             adjustments
             or history.flat_bars
             or result.get("size_skips")
             or result.get("balance_skips")
+            or result.get("valuation_only_marks")
         ):
             result["coverage"] = {
                 "requested_start": start,
@@ -94,6 +103,14 @@ def _imported(args: argparse.Namespace, *, market: Path | None = None) -> dict:
                 notes.append(
                     f"{history.flat_bars:,} quiet five-minute candles carried the prior close with zero volume."
                 )
+
+            if count := result.get("valuation_only_marks"):
+                unit = "valuation" if count == 1 else "valuations"
+                notes.append(
+                    f"The base run used a one-tick bid and two-tick ask for {count:,} "
+                    f"position {unit} at the minimum price. These quotes had zero size."
+                )
+
             for key, reason in (
                 ("quiet_skips", "for zero volume in the book"),
                 (
@@ -127,6 +144,7 @@ def main() -> None:
     parser.add_argument("period")
     parser.add_argument("--market", type=Path, default=MARKET)
     parser.add_argument("--history-db", type=Path, required=True)
+    parser.add_argument("--shared-history", type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--strategy-root", type=Path)
     source.add_argument("--uploaded", action="store_true")

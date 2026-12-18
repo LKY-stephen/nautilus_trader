@@ -36,7 +36,6 @@ def study(request: BacktestRequest) -> TargetStudy:
         data=market_data(request, SYMBOLS, STEP),
         make_decisions=Decisions,
         step=STEP,
-        capital=Decimal(1000),
         stop_fraction=Decimal("0.10"),
     )
 

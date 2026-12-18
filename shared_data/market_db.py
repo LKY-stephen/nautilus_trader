@@ -12,14 +12,18 @@ import duckdb
 
 from .archives import ROOT, START, STEP, archive, inventory, listings, months
 from .backfill import register_backfills
-from .normalize import PRICE, json_rows, partition, sql_path
+from .normalize import PRICE, catalog_path, json_rows, partition, sql_path
 
 DATABASE = "market.duckdb"
 
 
-def connect(root: Path = ROOT):
-    """Open the local catalogue without write access or exchange credentials."""
-    return duckdb.connect(str(root / DATABASE), read_only=True, config={"threads": 2})
+def connect(root: Path = ROOT) -> duckdb.DuckDBPyConnection:
+    """Open the catalogue read-only and resolve its partitions in this checkout."""
+    return duckdb.connect(
+        str(root / DATABASE),
+        read_only=True,
+        config={"threads": 2, "file_search_path": str(root.resolve())},
+    )
 
 
 def depth_rows(root, contracts):
@@ -135,6 +139,7 @@ def contract_history(db, root, contracts):
 def create_catalog(db, root: Path, start: int, end: int):
     from .gate_options import register_options
 
+    # Register options first to set the snapshot directory for all Parquet views
     register_options(db, root)
     contracts = {(s.venue, s.symbol): s for s in listings(root) if s.active}
     contract_history(db, root, contracts)
@@ -175,7 +180,7 @@ def create_catalog(db, root: Path, start: int, end: int):
     for name in ("candles", "marks", "funding"):
         pattern = root / "tables" / name / "venue=*" / "symbol=*" / "data.parquet"
         db.execute(f"""CREATE VIEW {name} AS
-           SELECT d.* FROM read_parquet({sql_path(pattern)},hive_partitioning=true) d
+           SELECT d.* FROM read_parquet({catalog_path(root, pattern)},hive_partitioning=true) d
            SEMI JOIN contracts USING (venue,symbol)
            WHERE t >= {int(start)} AND t {"<=" if name == "marks" else "<"} {int(end)}""")
     register_backfills(db, root, start, end)
@@ -184,7 +189,8 @@ def create_catalog(db, root: Path, start: int, end: int):
         # A venue can reuse a ticker. A monthly trade file may also contain
         # prints from a previous listing that must not seed this contract.
         db.execute(f"""CREATE VIEW candles_10s AS
-            SELECT d.* FROM read_parquet({sql_path(short / "*/*/*.parquet")},hive_partitioning=true,union_by_name=true) d
+            SELECT d.* FROM read_parquet({catalog_path(root, short / "*/*/*.parquet")},
+                                         hive_partitioning=true,union_by_name=true) d
             JOIN contracts USING(venue,symbol)
             WHERE t>=greatest({int(start)},launch//10*10) AND t<{int(end)}""")
         db.execute("""CREATE VIEW short_coverage AS

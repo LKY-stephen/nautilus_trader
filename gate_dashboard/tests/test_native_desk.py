@@ -12,14 +12,23 @@ from unittest.mock import AsyncMock, patch
 import duckdb
 import httpx
 
+from gate_dashboard.comparison_data import share_history
 from gate_dashboard.engine import RSI_STEP as STEP
 from gate_dashboard.engine import run_catalog
-from gate_dashboard.execution import DAY, HOUR, SLIPPAGE, Contract, MarketBar
+from gate_dashboard.execution import (
+    DAY,
+    HOUR,
+    SLIPPAGE,
+    Contract,
+    MarketBar,
+    market_data,
+)
 from gate_dashboard.gate import GateError
+from gate_dashboard.history import open_history
 from gate_dashboard.native import manager
 from gate_dashboard.native_catalog import portfolio_inputs, write_catalog
 from gate_dashboard.performance import report
-from gate_dashboard.research_worker import ResearchWorker
+from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import END
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
@@ -280,6 +289,104 @@ class TestNativeWorker(unittest.IsolatedAsyncioTestCase):
             (self.root / "catalogs" / first["catalog_id"] / "manifest.json").is_file()
         )
 
+    async def test_parallel_targets_share_series_and_keep_independent_fees(self):
+        self.seed_history((SYMBOL, "ETH_USDT"), fee="0.00075", rate="-0.002")
+        folder = self.root / "strategies"
+        folder.mkdir()
+        (folder / "dashboard.toml").write_text("[plugins.books]\nenabled = true\n")
+        (folder / "books.py").write_text(
+            """from gate_dashboard.examples.target_weights import study
+from gate_dashboard.strategy_imports import StrategyPlugin
+
+def build_strategy():
+    return StrategyPlugin.targets("Books", {"free": "Free", "paid": "Paid"}, study)
+"""
+        )
+        plans = [
+            (BacktestSpec(key, "books", self.root, {"trading_fee_bp": fee}), key)
+            for key, fee in (("free", "0"), ("paid", "7.5"))
+        ]
+
+        async def run(workers):
+            self.worker.start_batch("14d", plans, workers=workers)
+            await self.worker.job.task
+            batch = self.worker.job.batch
+            self.assertEqual(batch["workers"], workers)
+            self.assertEqual(
+                [item["state"] for item in batch["items"]],
+                ["completed", "completed"],
+                batch["items"],
+            )
+            return [self.store.backtest(row["id"]) for row in batch["items"]]
+
+        parallel = await run(2)
+        sequential = await run(1)
+        self.assertEqual(sum(r["history"]["series_loaded"] for r in parallel), 2)
+        self.assertEqual(sum(r["history"]["series_reused"] for r in parallel), 2)
+        self.assertEqual(D(parallel[0]["commission"]), 0)
+        self.assertGreater(D(parallel[1]["commission"]), 0)
+        for actual, expected in zip(parallel, sequential, strict=True):
+            for key in ("id", "batch_id", "history"):
+                actual.pop(key)
+                expected.pop(key)
+            self.assertEqual(actual, expected)
+        self.assertFalse(list(self.root.glob("backtest-*")))
+
+    def test_shared_history_preserves_quiet_counts_and_separates_time_windows(self):
+        self.seed_history((SYMBOL,), fee="0", rate="-0.00001234")
+        with duckdb.connect(str(self.root / "normalized" / DATABASE)) as db:
+            db.execute(
+                "UPDATE candles SET volume=0, synthetic=true WHERE t=?", [self.start]
+            )
+            db.execute(
+                "UPDATE funding SET paid_ms=paid_ms+22000 WHERE t=?", [self.start]
+            )
+        directory = self.root / "shared"
+        directory.mkdir()
+
+        def read(warmup, step=STEP):
+            with (
+                open_history(
+                    self.root / "history.sqlite3",
+                    self.root,
+                    self.start,
+                    END,
+                    local_only=True,
+                ) as history,
+                share_history(directory) as shared,
+            ):
+                request = BacktestRequest(
+                    "demo", "14d", self.start, END, {}, self.root, history
+                )
+                _, bars, funding = market_data(request, (SYMBOL,), step, warmup=warmup)[
+                    SYMBOL
+                ]
+                self.assertEqual(history.flat_bars, 1)
+                self.assertEqual(min(bars), self.start - warmup)
+                self.assertNotIn(END, bars)
+                self.assertEqual(funding[self.start + 22], (D("-0.00001234"), D("100")))
+                return (shared.loaded, shared.reused), dict(bars), funding
+
+        counts, bars, funding = read(STEP)
+        self.assertEqual(counts, (1, 0))
+        self.assertEqual(str(bars[self.start].close), "100.00000000")
+        self.assertEqual(bars[self.start].volume, 0)
+        funding.clear()
+        with (
+            patch(
+                "gate_dashboard.history.MarketHistory.bars", side_effect=AssertionError
+            ),
+            patch(
+                "gate_dashboard.history.MarketHistory.settlements",
+                side_effect=AssertionError,
+            ),
+        ):
+            counts, again, _ = read(STEP)
+        self.assertEqual(counts, (0, 1))
+        self.assertEqual(again, bars)
+        self.assertEqual(read(3 * STEP)[0], (1, 0))
+        self.assertEqual(read(3 * STEP, 3 * STEP)[0], (1, 0))
+
     async def test_target_worker_runs_the_registered_source_only(self):
         self.seed_history((SYMBOL, "ETH_USDT"), fee="0", rate="0")
         source = Path(__file__).resolve().parents[1] / "examples" / "target_weights.py"
@@ -304,6 +411,7 @@ class TestNativeWorker(unittest.IsolatedAsyncioTestCase):
 
         result = await run(plugin.source_id)
         self.assertEqual(result["report_version"], 2)
+        self.assertEqual(D(result["performance"]["starting_usdt"]), 10_000)
         self.assertEqual(result["history"], {"requests": 0, "inserted": 0})
         self.assertEqual(result["trade_count"], 2)
         self.assertEqual({t["opened"] for t in result["trades"]}, {self.start + STEP})

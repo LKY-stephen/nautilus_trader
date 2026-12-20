@@ -307,26 +307,31 @@ def build_strategy():
             for key, fee in (("free", "0"), ("paid", "7.5"))
         ]
 
-        async def run(workers):
-            self.worker.start_batch("14d", plans, workers=workers)
-            await self.worker.job.task
-            batch = self.worker.job.batch
-            self.assertEqual(batch["workers"], workers)
-            self.assertEqual(
-                [item["state"] for item in batch["items"]],
-                ["completed", "completed"],
-                batch["items"],
-            )
-            return [self.store.backtest(row["id"]) for row in batch["items"]]
-
-        parallel = await run(2)
-        sequential = await run(1)
+        self.worker.start_batch("14d", plans)
+        await self.worker.job.task
+        batch = self.worker.job.batch
+        self.assertEqual(batch["workers"], 2)
+        self.assertEqual(
+            [item["state"] for item in batch["items"]],
+            ["completed", "completed"],
+            batch["items"],
+        )
+        parallel = [self.store.backtest(row["id"]) for row in batch["items"]]
         self.assertEqual(sum(r["history"]["series_loaded"] for r in parallel), 2)
         self.assertEqual(sum(r["history"]["series_reused"] for r in parallel), 2)
         self.assertEqual(D(parallel[0]["commission"]), 0)
         self.assertGreater(D(parallel[1]["commission"]), 0)
-        for actual, expected in zip(parallel, sequential, strict=True):
-            for key in ("id", "batch_id", "history"):
+        for actual, (spec, _) in zip(parallel, plans, strict=True):
+            single = await self.worker.run(
+                spec.strategy,
+                "14d",
+                root=spec.root,
+                package=spec.package,
+                options=spec.options,
+            )
+            expected = self.store.backtest(single["id"])
+            self.assertEqual(actual.pop("batch_id"), batch["id"])
+            for key in ("id", "history"):
                 actual.pop(key)
                 expected.pop(key)
             self.assertEqual(actual, expected)

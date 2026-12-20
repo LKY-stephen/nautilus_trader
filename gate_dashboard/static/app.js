@@ -965,7 +965,6 @@ async function runBacktest(event) {
   });
   const requestOptions = { method: "POST" };
   if (all) {
-    params.set("workers", element("research-workers").value);
     requestOptions.headers = { "Content-Type": "application/json" };
     requestOptions.body = JSON.stringify(comparisonParameters.values());
   } else {
@@ -1656,10 +1655,6 @@ function updateBacktestControls() {
     ["starting", "running", "stopping"].includes(worker?.state) || runningBatch;
   const locked = backtestBusy || runningBatch || Boolean(worker?.batch_id);
   strategy.disabled = locked || !backtestCount;
-  const workers = element("research-workers");
-  workers.closest("label").hidden = !comparing() || backtestCount < 2;
-  workers.disabled = locked;
-  if (worker?.workers) workers.value = String(worker.workers);
   element("research-scenario").disabled = locked;
   element("research-parameters").disabled = locked;
   const run = element("run-backtest");

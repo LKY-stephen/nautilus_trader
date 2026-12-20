@@ -271,8 +271,8 @@ when you no longer need it.
    each hour. A scan can succeed with zero trades. A timeout shows `degraded` until a successful
    later scan. Check the public Gate and Binance feeds and DSM clock if it persists.
 1. Monitor CPU, RAM and swap for 24 hours, including an hourly scan during a backtest. The app
-   and all its workers share the 3 GiB limit. For **Run all**, set **Parallel strategies**
-   to **1 · Sequential** on this deployment. The longest guarded backtest used
+   and all its workers share the 3 GiB limit. **Run all** starts strategies in parallel.
+   Select a single strategy on the NAS if memory is tight. The longest guarded backtest used
    approximately 1.33 GiB of worker memory on the development machine. If scans slip, keep
    heavy replays on the workstation. Check that the NAS can reach the public feeds on
    `api.gateio.ws`, `fx-ws.gateio.ws`, `fapi.binance.com` and `fstream.binance.com`.

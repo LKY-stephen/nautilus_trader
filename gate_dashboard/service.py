@@ -1,6 +1,7 @@
 """Loopback control service for the Gate dashboard."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -42,7 +43,7 @@ from .gate import (
 from .native import worker_environment
 from .pair_feed import FEED, read_status
 from .products import GateProduct
-from .research_worker import MAX_WORKERS, BacktestBusy, BacktestSpec, ResearchWorker
+from .research_worker import BacktestBusy, BacktestSpec, ResearchWorker
 from .scenarios import END, NATIVE_SCENARIOS, SCENARIOS
 from .settings import GATE_SETTINGS, LOCAL_SETTINGS, credentials_for, read_settings
 from .shadow import STOPPING, ShadowStore, dumps
@@ -386,6 +387,8 @@ async def lifespan(app):
 async def index(request: Request):
     registry = request.app.state.strategies
     html = (STATIC / "index.html").read_text(encoding="utf-8")
+    script_version = hashlib.sha256((STATIC / "app.js").read_bytes()).hexdigest()[:16]
+    html = html.replace("__APP_JS_VERSION__", script_version)
     options = "".join(
         f'<option value="{key}">{escape(label)}</option>'
         for plugin in registry.loaded.values()
@@ -397,16 +400,6 @@ async def index(request: Request):
         for name, plugin in registry.loaded.items()
         if plugin.supports_backtest
         for key, label in plugin.variants.items()
-    )
-    count = sum(
-        len(plugin.variants)
-        for name, plugin in registry.loaded.items()
-        if plugin.supports_backtest and name not in registry.errors
-    )
-    workers = "".join(
-        f'<option value="{n}"{" selected" if n == 2 else ""}>'
-        f"{'All ' if n == count else ''}{n}</option>"
-        for n in range(2, min(count, MAX_WORKERS) + 1)
     )
     scripts = "".join(
         f'<script defer src="/api/strategies/{name}/view.js"></script>'
@@ -427,7 +420,6 @@ async def index(request: Request):
         )
     html = html.replace("<!-- Scenarios -->", scenarios)
     html = html.replace("<!-- Backtest options -->", backtests)
-    html = html.replace("<!-- Backtest workers -->", workers)
     html = html.replace("<!-- Strategy options -->", options).replace(
         "</head>", scripts + "</head>"
     )
@@ -818,11 +810,8 @@ async def backtest_all(request: Request):
         )
     if "strategy" in request.query_params:
         raise ValueError("Select one strategy or run the full comparison")
-    workers = request.query_params.getlist("workers") or ["2"]
-    if len(workers) != 1 or workers[0] not in {
-        str(i) for i in range(1, MAX_WORKERS + 1)
-    }:
-        raise ValueError(f"Choose between 1 and {MAX_WORKERS} parallel strategies")
+    if "workers" in request.query_params:
+        raise ValueError("Parallelism is automatic. Omit the workers parameter.")
     shared = strategy_options(request)
     body = await request.body()
     settings = json.loads(body, object_pairs_hook=_unique_options) if body else {}
@@ -859,9 +848,7 @@ async def backtest_all(request: Request):
     if unused:
         raise ValueError("No selected strategy supports " + ", ".join(sorted(unused)))
     try:
-        return JSONResponse(
-            worker.start_batch(period, plans, workers=int(workers[0])), 202
-        )
+        return JSONResponse(worker.start_batch(period, plans), 202)
     except BacktestBusy as exc:
         return JSONResponse({"error": str(exc)}, 409)
 

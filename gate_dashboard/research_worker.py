@@ -118,21 +118,21 @@ class ResearchWorker:
             task.add_done_callback(self._observe)
         return await asyncio.shield(self.job.task)
 
-    def start_batch(
-        self, period: str, plans: list[tuple[BacktestSpec, str]], *, workers: int = 1
-    ) -> dict:
-        """Reserve the desk for one scenario, including gaps between subprocesses."""
+    def start_batch(self, period: str, plans: list[tuple[BacktestSpec, str]]) -> dict:
+        """Run the comparison in parallel up to the host's worker limit."""
         if self.job and not self.job.task.done():
             raise BacktestBusy("A different backtest is running")
         if period not in NATIVE_SCENARIOS or not plans:
             raise ValueError("Choose a scenario with at least one backtest strategy")
-        if not 1 <= workers <= MAX_WORKERS:
-            raise ValueError(f"Choose between 1 and {MAX_WORKERS} parallel strategies")
         configs = [
             (spec.arguments(period), label, spec.options) for spec, label in plans
         ]
         queue = manager().Comparison(
-            uuid.uuid4().hex, current_ms(), period, configs, min(workers, len(plans))
+            uuid.uuid4().hex,
+            current_ms(),
+            period,
+            configs,
+            min(MAX_WORKERS, len(plans)),
         )
         job = self.job = BacktestJob(configs[0][0], batch=queue.snapshot(), queue=queue)
         self.state = "starting"

@@ -406,16 +406,12 @@ unavailable values, including undefined Sharpe when daily volatility is zero.
 
 ### Compare strategies
 
-In **Backtest**, choose a scenario and leave **All strategies** selected. **Run all** queues
-every loaded, validated variant that supports backtesting. As each variant finishes, the table
+In **Backtest**, choose a scenario and leave **All strategies** selected. **Run all** automatically
+runs every loaded, validated backtest variant in parallel. As each variant finishes, the table
 shows its Sharpe ratio, annual volatility, drawdown, worst and best day, APY, win rate, and
 profit factor alongside net P&L, trading fees, signed funding and trade count.
 Select a row to review the full report.
 
-- **Parallel strategies** sets how many variants can run at once. The default is two.
-  Choose **All** to start every variant together when the host has enough capacity.
-  Each process needs memory for its strategy and accounts. Use **1 · Sequential**
-  for the original execution mode on smaller machines.
 - **Shared settings** sets the drawdown stop, decision interval, initial equity, fee and spread
   for compatible strategies. Each interval shows how many variants support it. For example,
   selecting `8h` leaves a daily-only strategy on its own schedule.
@@ -442,10 +438,10 @@ For example, `option.trading_fee_bp=3.25` applies 3.25 bp per fill. The body
 `{"pairs":{"trading_fee_bp":"0"}}` overrides that fee for the pairs strategy.
 The server validates all settings before starting the queue.
 
-Use the `workers` query parameter to set the same limit through the API, for example
-`POST /api/backtest/all?scenario=1y&workers=3`. The maximum follows the available CPU
-count, with a minimum of two slots and a maximum of 16. The dashboard starts at most
-one worker per variant and keeps the comparison rows in the original order.
+The dashboard starts one process per variant up to the available CPU count, with
+at least two slots and at most 16. Additional variants start as slots open. The
+comparison keeps rows in their original order. Omit the former `workers` parameter
+from API requests.
 
 Parallel runs using `market_data` share candles and funding for matching database
 readers, symbols, intervals, warm-up periods and replay windows. The first worker

@@ -1,6 +1,7 @@
 """Test backtest comparisons, saved history and post-action holdings without venue access."""
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import sys
@@ -19,7 +20,7 @@ from gate_dashboard.allocation_replay import backtest_plugin
 from gate_dashboard.backtest_worker import _report
 from gate_dashboard.basket_replay import replay_with_positions
 from gate_dashboard.execution import DAY
-from gate_dashboard.research_worker import MAX_WORKERS, BacktestSpec, ResearchWorker
+from gate_dashboard.research_worker import BacktestSpec, ResearchWorker
 from gate_dashboard.scenarios import MARKET
 from gate_dashboard.service import create_app
 from gate_dashboard.shadow import ShadowStore
@@ -553,26 +554,41 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 400)
         self.assertIsNone(self.worker.job)
 
-    async def test_worker_limit_is_validated_before_scheduling(self):
-        self.registry.loaded["books"] = replace(example(), backtest=replay)
+    async def test_backtest_page_versions_the_script_with_its_contents(self):
+        html = (await self.client.get("/")).text
+        script = await self.client.get("/static/app.js")
+        self.assertEqual(script.status_code, 200)
+        version = hashlib.sha256(script.content).hexdigest()[:16]
+        self.assertIn(f'src="/static/app.js?v={version}"', html)
+
+    async def test_run_all_automatically_starts_every_variant_that_fits(self):
+        variants = {"first": "First", "second": "Second", "third": "Third"}
+        self.registry.loaded["books"] = replace(
+            example(), variants=variants, backtest=replay
+        )
         self.registry.config["books"] = {"upload": "books.py"}
         url = "/api/backtest/all"
         html = (await self.client.get("/")).text
-        self.assertIn('id="research-workers"', html)
-        self.assertIn('<option value="2" selected>All 2</option>', html)
-        with patch.object(self.worker, "start_batch", return_value={}) as start:
-            for query in ("0", str(MAX_WORKERS + 1), "-1", "2.5", "2&workers=1", ""):
-                response = await self.client.post(url + "?workers=" + query)
-                self.assertEqual(response.status_code, 400, response.text)
-            start.assert_not_called()
-            for query, count in (
-                ("", 2),
-                ("?workers=1", 1),
-                (f"?workers={MAX_WORKERS}", MAX_WORKERS),
-            ):
-                response = await self.client.post(url + query)
-                self.assertEqual(response.status_code, 202, response.text)
-                self.assertEqual(start.call_args.kwargs["workers"], count)
+        self.assertNotIn("research-workers", html)
+        for query in ("1", "2", "0", "-1", "2.5", "2&workers=1", ""):
+            response = await self.client.post(url + "?workers=" + query)
+            self.assertEqual(response.status_code, 400, response.text)
+        self.assertIsNone(self.worker.job)
+
+        launch = AsyncMock(side_effect=[ProcessFixture({}) for _ in variants])
+        with (
+            patch("gate_dashboard.research_worker.MAX_WORKERS", 4),
+            patch("asyncio.create_subprocess_exec", launch),
+        ):
+            response = await self.client.post(url)
+            self.assertEqual(response.status_code, 202, response.text)
+            self.assertEqual(response.json()["workers"], len(variants))
+            async with asyncio.timeout(5):
+                while launch.await_count < len(variants):
+                    await asyncio.sleep(0.01)
+            self.assertEqual(self.worker.status()["running"], list(variants))
+            self.assertEqual(self.worker.status()["queued"], [])
+            await self.worker.stop()
 
     async def test_parallel_completion_releases_one_slot_and_stop_drains_the_rest(self):
         plans = [
@@ -596,8 +612,9 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
         first, third = ProcessFixture({}), ProcessFixture({})
         launch = AsyncMock(side_effect=[first, second, third])
         self.enterContext(patch("asyncio.create_subprocess_exec", launch))
+        self.enterContext(patch("gate_dashboard.research_worker.MAX_WORKERS", 2))
         async with asyncio.timeout(5):
-            self.worker.start_batch("1y", plans, workers=2)
+            self.worker.start_batch("1y", plans)
             while launch.await_count < 2:
                 await asyncio.sleep(0.01)
             self.assertEqual(self.worker.status()["running"], ["one", "two"])
@@ -649,8 +666,9 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
         launch = AsyncMock(side_effect=[ready, pending])
         self.registry.loaded["three"] = replace(example(), variants={"three": "Third"})
         self.registry.config["three"] = {"enabled": True}
-        with patch(
-            "gate_dashboard.research_worker.asyncio.create_subprocess_exec", launch
+        with (
+            patch("gate_dashboard.research_worker.MAX_WORKERS", 1),
+            patch("asyncio.create_subprocess_exec", launch),
         ):
             self.worker.start_batch("1y", plans)
             async with asyncio.timeout(5):
@@ -683,6 +701,7 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
         launch = AsyncMock(side_effect=[first, second])
         first.written.set()
         with (
+            patch("gate_dashboard.research_worker.MAX_WORKERS", 2),
             patch("asyncio.create_subprocess_exec", launch),
             patch.object(
                 self.store,
@@ -691,7 +710,7 @@ class TestBacktestComparison(unittest.IsolatedAsyncioTestCase):
             ),
             self.assertLogs("gate_dashboard.research_worker", "ERROR"),
         ):
-            self.worker.start_batch("1y", plans, workers=2)
+            self.worker.start_batch("1y", plans)
             with self.assertRaises(sqlite3.OperationalError):
                 await self.worker.job.task
         self.assertEqual(launch.await_count, 2)

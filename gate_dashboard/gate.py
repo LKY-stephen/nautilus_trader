@@ -391,16 +391,27 @@ class GateRest:
             raise GateError(f"Invalid funding data for {symbol}")
         return sorted(rows, key=lambda row: row["t"], reverse=True)
 
-    async def historical_spot(self, symbol: str, start: int, end: int) -> list:
+    async def historical_spot(
+        self, symbol: str, start: int, end: int, *, interval: str = "5m"
+    ) -> list:
+        """Request public spot candles for the basis study or a USDT paper portfolio."""
         pairs = {FX_SYMBOL, "USDC_USDT", "BTC_USDC", "ETH_USDC", "SOL_USDC"}
-        if self.testnet or symbol not in pairs or not 0 < end - start <= 900 * 300:
+        if (
+            self.testnet
+            or interval not in ("5m", "4h")
+            or not isinstance(symbol, str)
+            or (
+                symbol not in pairs and not re.fullmatch(r"[A-Z0-9]{1,64}_USDT", symbol)
+            )
+            or not 0 < end - start <= 900 * INTERVALS[interval]
+        ):
             raise ValueError("Invalid public Gate spot candle request")
         return await self._request(
             "GET",
             "/spot/candlesticks",
             query={
                 "currency_pair": symbol,
-                "interval": "5m",
+                "interval": interval,
                 "from": start,
                 "to": end - 1,
             },

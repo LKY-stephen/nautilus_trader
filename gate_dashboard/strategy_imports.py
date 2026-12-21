@@ -13,6 +13,7 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation, localcontext
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -23,6 +24,7 @@ from .history import MarketHistory
 from .pair_inputs import bind_pair_reader
 from .shadow import STOPPING, ShadowStore
 from .shadow_recovery import check_recovery
+from .spot_inputs import bind_spot_reader
 from .strategy_uploads import UploadStore
 
 API_VERSION = 1
@@ -486,6 +488,16 @@ def _build_plugin(module: ModuleType) -> StrategyPlugin:
     plugin = factory()
     if isinstance(plugin, StrategyPlugin) and plugin.api_version == API_VERSION:
         bind_pair_reader(module, plugin.variants)
+        if bind_spot_reader(module):
+            from .spot_shadow import SpotSession
+
+            name = plugin.name.removesuffix(" (Backtest only)")
+            plugin = replace(
+                plugin,
+                name=name,
+                variants=dict.fromkeys(plugin.variants, name),
+                create=partial(SpotSession, module),
+            )
 
     # Apply the desk default before validation so both workers and the forms agree
     if not isinstance(plugin, StrategyPlugin) or not isinstance(

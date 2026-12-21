@@ -597,6 +597,20 @@ select {
 #shadow .model {
   padding: 0;
 }
+#shadow-spot .table-scroll {
+  max-height: 320px;
+}
+#shadow-spot th {
+  position: sticky;
+  top: 0;
+}
+#shadow-journal summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+#shadow-journal details div {
+  margin-top: 6px;
+}
 #shadow .model .panel-header {
   flex-wrap: wrap;
 }

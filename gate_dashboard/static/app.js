@@ -1283,6 +1283,28 @@ function shadowEventSummary(kind, payload, samples) {
     return `${payload.symbol} · ${payload.side} · ${payload.quantity} @ ${payload.price}`;
   if (kind === "funding")
     return `${payload.symbol} · ${signed(payload.cash, " USDT")}`;
+  if (kind === "spot_bar" && Array.isArray(payload.fills)) {
+    const lines = [];
+    for (const book of ["hedge", "spread"]) {
+      for (const [asset, quantity] of Object.entries(payload[book] || {})) {
+        if (Number(quantity))
+          lines.push(`${asset} · ${book} target ${quantity}`);
+      }
+    }
+    for (const fill of payload.fills)
+      lines.push(
+        `${shadowEventSummary("fill", fill)} · fee ${fill.fee} USDT`,
+      );
+    for (const item of payload.settlements || [])
+      lines.push(
+        `${stamp(item.t)} UTC · ${item.symbol} · funding ${item.cash} USDT`,
+      );
+    if (!lines.length) return payload.reason;
+    const details = make("details");
+    details.append(make("summary", payload.reason));
+    for (const line of lines) details.append(make("div", line));
+    return details;
+  }
   if (payload.reason) return payload.reason;
   if (payload.error) return `${payload.symbol} · ${payload.error}`;
   return payload.symbol || "—";
@@ -1443,6 +1465,22 @@ function renderShadow() {
       : live;
   const status = element("shadow-status");
   element("shadow-results").hidden = !run;
+  const spot = Object.entries(run?.spot_market || {});
+  element("shadow-spot").hidden = !spot.length;
+  if (spot.length) {
+    element("shadow-spot-time").textContent =
+      `4h candles ending ${stamp(run.close_t)} UTC · ${spot.length} pairs`;
+    element("shadow-spot-rows").replaceChildren(
+      ...spot.map(([symbol, bar]) =>
+        rowValues(make("tr"), [
+          [symbol],
+          [String(bar.spot)],
+          [String(bar.perpetual)],
+          [format(bar.turnover)],
+        ]),
+      ),
+    );
+  }
   if (!shadowBusy) {
     status.classList.toggle(
       "error",
@@ -1464,6 +1502,12 @@ function renderShadow() {
     detailRows("shadow-settings", [
       ["Strategy", strategy.selectedOptions[0].text],
       ["State", run.state],
+      ...(spot.length && active && run === live
+        ? [
+            ["Next hedge reset", `${stamp(run.next_hedge)} UTC`],
+            ["Next spread reset", `${stamp(run.next_spread)} UTC`],
+          ]
+        : []),
       ...Object.entries(run.options || {}).map(([name, value]) => [
         fields.elements.namedItem("option." + name)?.labels?.[0].firstChild
           .textContent || name,

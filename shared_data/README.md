@@ -52,6 +52,7 @@ symbol in joins, including Binance contract prefixes.
 | --- | --- |
 | `contracts`, `contract_history` | Current terms and dated observations. History records the first observation per day and changes within the day. A missing snapshot is unknown. |
 | `candles` | Five-minute opening time, OHLC, activity and provenance. A missing row or zero volume carries the previous traded close with zero activity. A new listing needs a valid price before carry can begin. |
+| `spot_candles_4h` | Closed Gate spot candles with base volume, USDT turnover and source provenance. A pair can share its symbol with a perpetual. |
 | `trading` | Gate contracts or Binance base units, base equivalent, USDT turnover, trade count and taker flows. Gate conversion uses the observed contract multiplier. |
 | `marks`, `funding` | Closing mark and index observations, signed funding rate, actual payment time in milliseconds and settlement mark source. Marks can include the right boundary. |
 | `index_observations`, `index_only` | Verified supplemental Binance index closes, with their own source URLs and hashes. The second relation contains only closes without a matching mark. |
@@ -71,6 +72,31 @@ The [dashboard reader](../gate_dashboard/README.md#read-historical-inputs) and
 reads exchange files inside `normalized/sources/` and preserves import receipts
 in `normalized/inventory/`. Files from older studies outside `normalized/` cannot
 override the catalogue.
+
+## Gate spot history
+
+The [spot manifest](gate_spot_4h.csv) covers 21 Gate USDT pairs from 2024-09-15
+through 2026-12-13 UTC, including warm-up for the one-year spread studies. Each pair
+has 4,920 four-hour candles. Use `t` for the opening second and `close_t` for the
+exclusive end. Only use the close after that boundary. The published table preserves
+Gate's OHLC even on the 19 reported zero-volume bars. Those bars supply no fills.
+
+Open the existing dated catalogue with `shared_data.market_db.connect()`. It binds
+`tables/spot_candles_4h/gate.parquet` as a session view so the catalogue checksum
+stays valid for the original uploads. New catalogue builds include the view directly.
+For a DuckDB shell on the dated snapshot, run the following from `market/normalized/`.
+
+```sql
+CREATE TEMP VIEW spot_candles_4h AS FROM read_parquet('tables/spot_candles_4h/gate.parquet');
+SELECT symbol, min(t), max(close_t), count(*) FROM spot_candles_4h GROUP BY symbol;
+```
+
+The Parquet file is sufficient for replay. To reproduce it from the 126 pinned
+public responses, run `python/.venv/bin/python -m shared_data.gate_spot --download`.
+Omit `--download` to rebuild offline from `sources/gate/spot_4h/`. The importer
+checks the source hashes, every UTC slot, the closed flag and exact OHLCV before
+replacing the partition. It keeps `volume` in base units and `quote_volume` in USDT.
+The source URL and SHA-256 identify the exchange response for each candle.
 
 ## Verified supplements
 

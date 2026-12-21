@@ -320,6 +320,16 @@ settlements = request.history.settlements(symbol)
   the scenario. Reads cannot extend beyond its end or include an open candle.
 
 The reader never fills a gap from SQLite, older study files or a network request.
+
+The original V102, V180, V132, V192, G026 and G018 uploads read
+[Gate spot history](../shared_data/README.md#gate-spot-history) from the same
+catalogue during dashboard backtests. They use four-hour spot closes and USDT
+turnover alongside Gate perpetual candles and funding. Choose **1 year** for
+the full study. The six uploads pin the original catalogue checksum and spot
+responses. Keep the dated catalogue and its tables together. An explicit
+`TESTSTRATEGY_GATE_PANEL` still takes precedence. Standalone scripts and custom
+downloaders keep their own data loading behavior.
+
 Studies using `market_data` need complete warm-up data after the latest launch and the
 snapshot start. A missing candle, rate or mark can shorten the study to the last
 complete interval. Missing inputs at the start stop the replay. The report records
@@ -477,6 +487,43 @@ The equity chart, fees, funding, positions and journal refer to the displayed ru
 The dashboard saves the resolved options with its snapshots, records equity at journal
 events and samples active sessions each minute in `runs.sqlite3`. Older journals retain
 their available samples.
+
+#### Gate spot hedge and directional spread
+
+Select an original **V102, V132, V180, V192, G018 or G026** upload and choose
+**Start shadow**. The dashboard recognizes these six files by their source hashes
+and supplies the paper session in place of their historical placeholder. Custom
+session implementations stay in control of their own execution. This feature uses
+public Gate data only and never submits orders. The standalone files are unchanged.
+
+The dashboard shares one feed across these accounts. It uses the
+[dated spot and perpetual history](../shared_data/README.md#gate-spot-history)
+for the part of the 84-day lookback covered by the archive, then requests the
+remaining closed bars and settlements from Gate. The backtest panel override
+does not replace current Shadow inputs. Each four-hour close needs all 21 spot
+candles, 48 five-minute perpetual observations per pair and priced funding events.
+Incomplete data puts the account in **waiting** with its last verified marks.
+
+The first update starts flat. It ranks the pairs through the latest UTC midnight
+and sizes the targets at the latest completed four-hour close. The first possible
+fill is at the **next four-hour UTC close**. Hedge selection resets every seven
+days and spread weights reset every 21 or 42 days according to the upload.
+Expand a **spot bar** in the journal to inspect targets, simulated fills and funding.
+The spot table displays the close time, both prices and spot turnover in USDT.
+
+The simulation uses the upload's 10,000 USDT allocation, quantity and price
+increments, 2 bp slippage, 20 bp spot fee and 7.5 bp perpetual fee. A matched
+spot buy and perpetual short require sufficient volume on both markets and execute
+together. The directional spread has its own positions. The account retries
+unfilled targets at subsequent closes. Funding applies to the existing perpetual
+quantities before new fills. Exact decimal sizing rebalances at precisely 15%
+spread drift, where a floating-point backtest can round below the threshold.
+
+Recovery restores positions, targets, fees, funding and the last processed close.
+The account catches up missed marks and funding without filling during downtime.
+It skips fills if a close arrives five minutes late or later. **Stop shadow**
+preserves the final marked positions. The historical study's end-of-window
+liquidation does not run in Shadow.
 
 #### BTC/ETH options and funding
 

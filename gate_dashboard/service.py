@@ -48,6 +48,8 @@ from .scenarios import END, NATIVE_SCENARIOS, SCENARIOS
 from .settings import GATE_SETTINGS, LOCAL_SETTINGS, credentials_for, read_settings
 from .shadow import STOPPING, ShadowStore, dumps
 from .shadow_recovery import checkpoint_for, restore_account
+from .spot_feed import SpotFeed
+from .spot_shadow import SpotSession
 from .strategy_imports import (
     PaperSession,
     StrategyPlugin,
@@ -201,6 +203,7 @@ class Dashboard:
         research_only: bool = False,
     ) -> None:
         self.gate = GateRest(http)
+        self.spot_feed = SpotFeed(self.gate)
         self.http = http
         self.research_only = research_only
         self.fee_credentials = None
@@ -975,6 +978,8 @@ def _start_shadow(
     store = dashboard.shadow_store
     with store.restoring() if saved else nullcontext():
         run = _new_session(plugin, strategy, store, options)
+        if isinstance(run, SpotSession):
+            run.feed = dashboard.spot_feed
     try:
         if saved is not None:
             with store.restoring():

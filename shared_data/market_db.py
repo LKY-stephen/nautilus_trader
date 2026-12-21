@@ -12,6 +12,7 @@ import duckdb
 
 from .archives import ROOT, START, STEP, archive, inventory, listings, months
 from .backfill import register_backfills
+from .gate_spot import PARTITION as SPOT_PARTITION
 from .normalize import PRICE, catalog_path, json_rows, partition, sql_path
 
 DATABASE = "market.duckdb"
@@ -19,11 +20,36 @@ DATABASE = "market.duckdb"
 
 def connect(root: Path = ROOT) -> duckdb.DuckDBPyConnection:
     """Open the catalogue read-only and resolve its partitions in this checkout."""
-    return duckdb.connect(
+    db = duckdb.connect(
         str(root / DATABASE),
         read_only=True,
         config={"threads": 2, "file_search_path": str(root.resolve())},
     )
+    try:
+        # The original spread studies pin the catalogue file's digest
+        _register_spot(db, root, temporary=True)
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def _register_spot(
+    db: duckdb.DuckDBPyConnection, root: Path, *, temporary: bool
+) -> None:
+    path = root / SPOT_PARTITION
+    if not path.is_file():
+        return
+
+    if (
+        temporary
+        and db.execute(
+            "SELECT 1 FROM duckdb_views() WHERE view_name='spot_candles_4h'"
+        ).fetchone()
+    ):
+        return
+    db.execute(f"""CREATE {"TEMP " if temporary else ""}VIEW spot_candles_4h AS
+        FROM read_parquet({catalog_path(root, path)})""")
 
 
 def depth_rows(root, contracts):
@@ -141,6 +167,7 @@ def create_catalog(db, root: Path, start: int, end: int):
 
     # Register options first to set the snapshot directory for all Parquet views
     register_options(db, root)
+    _register_spot(db, root, temporary=False)
     contracts = {(s.venue, s.symbol): s for s in listings(root) if s.active}
     contract_history(db, root, contracts)
     db.execute("""CREATE TABLE contracts(

@@ -1,10 +1,10 @@
 # Shared Binance and Gate data
 
-The research database is `market/normalized/market.duckdb`. Keep its sibling `tables/`
-directory with it. The catalogue reads those compressed Parquet partitions directly.
-Use this database for training, testing and replay. Git LFS stores the catalogue and
-Parquet files. Git tracks the small candle metadata files alongside the partitions.
-Downloads, import receipts, audit reports and backups stay local.
+The normalized research snapshot is local-only and is not stored in this repository.
+It consists of `market/normalized/market.duckdb` and its sibling `tables/` directory.
+The catalogue reads those compressed Parquet partitions directly. Restore the approved
+snapshot from its separately managed archive or provider before using it for training,
+testing or replay. Downloads, import receipts, audit reports and backups stay local.
 
 Install [the dashboard dependencies](../gate_dashboard/dependencies.txt) into the managed
 Python environment. Run the module commands below from the repository root with
@@ -13,22 +13,18 @@ Only public exchange data is used. The commands require no trading credentials.
 
 ## Restoring a snapshot
 
-Install Git LFS. If the checkout contains pointer files, run these commands from the
-repository root to download the snapshot. Allow space for both the LFS cache and the
-working copy. The December 2026 snapshot takes about 56 GiB in each.
-
-```sh
-git lfs install --local
-git lfs pull --include="shared_data/market/normalized/**"
-```
+`git clone` does not fetch the snapshot. Restore the approved snapshot into
+`shared_data/market/normalized/`, keeping `market.duckdb` and `tables/` together.
+The December 2026 snapshot takes about 56 GiB in the working copy. Verify the snapshot
+against checksums supplied by its archive or provider, when available.
 
 The dashboard and `connect()` resolve the tables relative to the catalogue. For a
 DuckDB shell, start in `shared_data/market/normalized/` and open `market.duckdb`.
 Reading the snapshot requires no import. Rebuilding it also requires the original
 `sources/` and `inventory/` directories, including the backfill evidence.
 
-After a refresh, stage `market.duckdb` and `tables/` together with Git LFS enabled.
-Check the remote's LFS storage and bandwidth allowances before pushing.
+Do not add the generated database or Parquet partitions to Git. Keep refreshed snapshots
+in the separately managed data archive or provider, with their checksums and audit reports.
 
 ## Reading a snapshot
 

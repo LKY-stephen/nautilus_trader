@@ -2,11 +2,10 @@
 /market/*
 !/market/normalized/
 /market/normalized/*
-!/market/normalized/market.duckdb
+/market/normalized/market.duckdb
 !/market/normalized/tables/
 /market/normalized/tables/**
 !/market/normalized/tables/**/
-!/market/normalized/tables/**/*.parquet
 !/market/normalized/tables/candles/venue=*/symbol=*/data.json
 /market/normalized/tables/flow/
 

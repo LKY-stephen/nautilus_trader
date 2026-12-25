@@ -1,2 +1,0 @@
-market/normalized/market.duckdb filter=lfs diff=lfs merge=lfs -text
-market/normalized/tables/**/*.parquet filter=lfs diff=lfs merge=lfs -text
